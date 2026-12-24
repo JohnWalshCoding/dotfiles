@@ -14,6 +14,10 @@
 local projects_folder = "~/projects"   -- each Git checkout in it is a project
 local claude = "claude"                -- looked for in ~/.local/bin and on the login shell's PATH
 local coordinator = "coordinator"      -- the agent to start, if ~/.claude/agents has it
+-- Seconds to wait after creating a session on another machine. Rex 1.0.1 learns of it over a separate
+-- connection. Asked to go there within about 50 ms, it gave up 5 seconds later ("no host lists it"),
+-- though it had already attached to the session. Rex has no way to ask whether it lists a session.
+local new_session_pause = 1
 
 local terminal = "com.superlogical.terminal"
 
@@ -155,6 +159,8 @@ exec "$SHELL" -l]]
 
 -- Starts Claude in a project, in its session if that is open, and says where. If a tab started here is
 -- still running Claude, which may not have reported its status yet, says where that is instead.
+-- Only a new session on another machine needs the pause. In an open one the app already lists the session,
+-- and the new tab is its active tab.
 local function start_in(project)
   local name = project.coordinator and coordinator or "claude"
   local command = { "/bin/sh", "-ic", wrapper, "sh", claude }
@@ -186,6 +192,7 @@ local function start_in(project)
 
     local key = "start " .. attempt .. " " .. project.path:sub(-100)
     local window, made = { window_label = name, layout = layout }, nil
+    local new_session = not session
     if session then
       window.session_id, window.idempotency_key = session.session_id, key
       made, problem = rex.call("session.new_window", window)
@@ -198,7 +205,10 @@ local function start_in(project)
     if not made then break end
     if not before[made.window_id] then
       for _, term in ipairs(terminals(session)) do
-        if term.window.window_id == made.window_id then return place(term) end
+        if term.window.window_id == made.window_id then
+          if new_session and project.host then rex.sleep(new_session_pause) end
+          return place(term)
+        end
       end
     end
   end

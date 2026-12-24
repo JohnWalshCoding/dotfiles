@@ -216,7 +216,7 @@ class App:
                 self.before_choice.get(choice, lambda: None)()
                 result = {"cancelled": True} if choice is None else {
                     "ids": [next(i["id"] for i in prompt["items"] if choice in i["title"])]}
-                started = time.monotonic()
+                started = self.answered = time.monotonic()
                 self.request("client.reply", {"call_id": payload["call_id"], "result": result})
             elif message["type"] == "client_call_requested":
                 calls.append(payload)
@@ -263,6 +263,7 @@ class AgentsTest(unittest.TestCase):
         try:
             return app.run_action(*choices, showing=showing)
         finally:
+            self.took = time.monotonic() - app.answered  # from the last choice to the end of the action
             app.close()
 
     def one_of_each(self):
@@ -563,6 +564,29 @@ class AgentsTest(unittest.TestCase):
         _, result, _ = self.open_list(servers, "api", showing=showing)  # on the machine being shown
         self.assert_started(self.studio, result, "api")
         self.assertEqual((self.home.labels(), self.studio.labels()), (["shop"], ["api"]))
+
+    def test_pause_only_after_creating_a_session_on_another_machine(self):
+        self.home.add_projects("shop")
+        self.studio.add_projects("api", "docs")
+        self.studio.rex("new", "api", "--window", "notes")
+        (self.studio.home / "silent").touch()
+        servers = {"studio": self.studio}
+        for what, choice, server, project, pauses in (
+                ("new session on another machine", "docs", self.studio, "docs", True),
+                ("tab that is already there", "docs", self.studio, "docs", False),
+                ("new tab in an open session there", "api", self.studio, "api", False),
+                ("new session on this Mac", "shop", self.home, "shop", False),
+                ("agent on this Mac", "coordinator · shop", self.home, "shop", False)):
+            with self.subTest(what):
+                _, result, _ = self.open_list(servers, choice)
+                (self.assertGreaterEqual if pauses else self.assertLess)(self.took, 1)
+                session, window, block = self.tab(server, project)
+                self.assert_selects(result, session, window)
+                self.until(lambda: "ready" in server.screen(project, block))
+        self.studio.agent("api", "cache", dict(state="done"))
+        with self.subTest("agent on another machine"):
+            self.open_list(servers, "cache")
+            self.assertLess(self.took, 1)
 
     def test_looking_leaves_nothing_behind(self):
         self.studio.add_projects("api")
