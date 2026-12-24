@@ -1,5 +1,7 @@
 README.md
 LICENSE
+tests
+tests/**
 {{- if not (stat (joinPath .chezmoi.homeDir ".claude/agents/coordinator.md")) }}
 .zsh/claude.zsh
 .config/workmux

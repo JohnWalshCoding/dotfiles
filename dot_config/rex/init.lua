@@ -43,3 +43,7 @@ rex.bind("repeat/esc", "client.mode.exit")
 -- Copy mode and paste
 rex.bind("ctrl+space>esc", "pane.copy_mode.enter")
 rex.bind("ctrl+space>p", "pane.paste")
+
+-- Coding agents on every connected machine, whoever needs an answer first (agents.lua)
+require("agents")
+rex.bind("ctrl+space>space", "agents")

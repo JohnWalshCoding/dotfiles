@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Tests for the Rex agent list (dot_config/rex/agents.lua), with real Rex servers and a stand-in for the Mac app.
+
+They start their own servers, with their own sockets and state, and never contact another one.
+Run: python3 tests/test_rex_agents.py -v
+With --show, print example lists and how long they took instead.
+"""
+import base64
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+CONFIG = Path(__file__).resolve().parent.parent / "dot_config/rex"
+REX = shutil.which("rex")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("REX")}
+
+
+class Server:
+    """A Rex server of our own, in its own home directory. That is where the rex command looks for the server
+    whose host list it uses; REX_SERVER doesn't change that. The time zones vary, because times carry theirs."""
+
+    def __init__(self, root, name, zone, config=""):
+        self.home = root / name[0]  # short, because a socket's path can't be long
+        self.home.mkdir()
+        self.socket = str(self.home / "Library/Application Support/rex/server.sock")
+        self.address = "unix://" + self.socket.replace(" ", "%20")
+        self.env = ENV | {"HOME": str(self.home), "REX_SERVER": self.address, "TZ": zone}
+        conf = root / name
+        shutil.copytree(CONFIG, conf)
+        with open(conf / "init.lua", "a") as f:
+            f.write(config)
+        self.log = open(root / f"{name}.log", "w")
+        self.proc = subprocess.Popen(
+            [REX, "server", "run", "--listen", self.address, "--config", str(conf / "init.lua"), "--no-fs"],
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=self.env, start_new_session=True)
+        for _ in range(100):
+            if self.rex("whoami", check=False).returncode == 0:
+                return
+            time.sleep(0.1)
+        raise RuntimeError(Path(self.log.name).read_text())
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(20)
+        self.log.close()
+
+    def rex(self, *args, check=True):
+        return subprocess.run([REX, "--autostart=false", *args], check=check, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env)
+
+    def call(self, method, args):
+        out = self.rex("api", "call", method, json.dumps(args), check=False)
+        return ({"result": json.loads(out.stdout)} if out.returncode == 0
+                else {"error": {"code": "internal", "message": out.stderr.strip()}})
+
+    def view(self, session):
+        return json.loads(self.rex("session", "inspect", session, "--json").stdout)
+
+    def agent(self, project, name, *reports, cwd="/"):
+        """Opens a tab whose program sends these reports and then waits. Returns once Rex has them."""
+        codes = "".join(report(**r) for r in reports)
+        command = ["--", "/bin/sh", "-c", 'printf %s "$1"; exec sleep 600', "agent", codes]
+        labels = [s["label"] for s in json.loads(self.rex("ls", "--json").stdout).get("sessions") or []]
+        if project in labels:
+            made = self.rex("window", "new", "-s", project, "-c", cwd, "--json", *([name] if name else []), *command)
+            block = json.loads(made.stdout)["block_ids"][0]
+        else:
+            made = self.rex("new", project, "-c", cwd, "--json", *(["--window", name] if name else []), *command)
+            block = json.loads(made.stdout)["initial_windows"][0]["block_ids"][0]
+        self.wait_for_status(project, block)
+        return block
+
+    def wait_for_status(self, project, block):
+        for _ in range(100):
+            out = self.rex("block", "call", "-s", project, "-b", block, "program_status")
+            if json.loads(out.stdout)["records"]:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("the fake agent's status never arrived")
+
+    def clear(self):
+        for session in json.loads(self.rex("ls", "--json").stdout).get("sessions") or []:
+            self.rex("kill", session["session_id"])
+
+
+def report(state, msg="", **keys):
+    pairs = {"state": state, "app": "fake", **keys}
+    if msg:
+        pairs["msg"] = base64.b64encode(msg.encode()).decode()
+    return "\033]7501;" + ":".join(f"{k}={v}" for k, v in pairs.items()) + "\033\\"
+
+
+class App:
+    """Does the Mac app's part: runs the action, passes its calls on to other servers, and answers its question."""
+
+    def __init__(self, home, servers):
+        self.servers = servers  # label -> Server, or None for one whose connection hangs
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(12)
+        self.sock.connect(home.socket)
+        self.file = self.sock.makefile("rb")
+        self.sock.sendall(b"GET /api/control HTTP/1.1\r\nHost: rex\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                          b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: rex.control.v1\r\n"
+                          b"Sec-WebSocket-Key: " + base64.b64encode(os.urandom(16)) + b"\r\n\r\n")
+        while self.file.readline().strip():
+            pass
+        self.send({"type": "hello", "client": {"kind": "app", "platform": "macos", "name": "test", "version": "1.0.1"},
+                   "api_revision": 31})
+        self.count = 0
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+    def send(self, message):
+        data, mask = json.dumps(message).encode(), os.urandom(4)
+        size = bytes([0x80 | len(data)]) if len(data) < 126 else b"\xfe" + struct.pack(">H", len(data))
+        self.sock.sendall(b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def receive(self):
+        data = b""
+        while True:
+            first, size = self.file.read(2)
+            if size == 126:
+                size = struct.unpack(">H", self.file.read(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self.file.read(8))[0]
+            part = self.file.read(size)
+            if first & 0x0F in (0, 1):
+                data += part
+                if first & 0x80:
+                    message = json.loads(data)
+                    return message["payload"] if message["type"] == "event" else message
+
+    def request(self, method, payload):
+        self.count += 1
+        self.send({"type": "request", "id": f"t-{self.count}", "method": method, "payload": payload})
+        return f"t-{self.count}"
+
+    def run_action(self, *choices):
+        """Presses the key. Each choice is part of a row's title, or None to close the list.
+
+        Returns the lists that were shown, the actions the app was asked to perform, and the calls the
+        action made to other servers.
+        """
+        started, prompts, calls, choices = time.monotonic(), [], [], list(choices)
+        servers = [{"name": label, "id": label} for label in self.servers]
+        wanted = self.request("client.action", {"action": "agents", "origin": "key", "servers": servers})
+        while True:
+            message = self.receive()
+            payload = message.get("payload") or {}
+            if message["type"] == "response" and message["id"] == wanted:
+                if message.get("error"):
+                    raise RuntimeError(message["error"])
+                return prompts, payload, calls
+            if message["type"] == "client_prompt_requested":
+                prompt = payload["prompt"]
+                prompts.append(prompt | {"seconds": time.monotonic() - started})
+                choice = choices.pop(0)
+                result = {"cancelled": True} if choice is None else {
+                    "ids": [next(i["id"] for i in prompt["items"] if choice in i["title"])]}
+                started = time.monotonic()
+                self.request("client.reply", {"call_id": payload["call_id"], "result": result})
+            elif message["type"] == "client_call_requested":
+                calls.append(payload)
+                server = self.servers[payload["server"]]
+                if server:
+                    self.request("client.reply", {"call_id": payload["call_id"],
+                                                  **server.call(payload["method"], payload["args"])})
+
+
+def lines(prompt):
+    """The list as text, with the times blanked out."""
+    return [re.sub(r"\b\d+s\b", "0s", " | ".join(filter(None, (i["title"], i.get("detail"), i.get("subtitle")))))
+            for i in prompt["items"]]
+
+
+@unittest.skipUnless(REX, "the rex command is not installed")
+class AgentsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="rxa-", dir="/tmp")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls.root, ignore_errors=True)
+        cls.studio = Server(cls.root, "studio", "UTC")
+        cls.addClassCleanup(cls.studio.stop)
+        addresses = {"studio": cls.studio.address, "attic": f"unix://{cls.root}/attic.sock",
+                     "cellar": f"unix://{cls.root}/cellar.sock"}
+        cls.home = Server(cls.root, "main", "America/New_York", "".join(
+            f'\nrex.host{{ label = "{label}", endpoint = "{address}" }}' for label, address in addresses.items()))
+        cls.addClassCleanup(cls.home.stop)
+        # attic accepts connections and never says anything. cellar doesn't exist.
+        cls.attic = socket.socket(socket.AF_UNIX)
+        cls.attic.bind(str(cls.root / "attic.sock"))
+        cls.attic.listen()
+        cls.addClassCleanup(cls.attic.close)
+
+    def tearDown(self):
+        self.home.clear()
+        self.studio.clear()
+
+    def open_list(self, servers, *choices):
+        app = App(self.home, servers)
+        try:
+            return app.run_action(*choices)
+        finally:
+            app.close()
+
+    def one_of_each(self):
+        self.home.agent("shop", "tidy", dict(state="idle"))
+        self.home.agent("shop", "search", dict(state="working", msg="Running tests", progress=40))
+        self.home.agent("shop", "invoices", dict(state="done", msg="All tests pass"))
+        self.home.agent("shop", "fix-login", dict(state="blocked", kind="permission", msg="Run: rm -rf build"))
+        time.sleep(1.1)  # times are compared in whole seconds
+        self.home.agent("blog", "import", dict(state="error", msg="API error"))
+
+    EACH = ["fix-login · shop | Needs your OK · 0s | Run: rm -rf build",
+            "import · blog | Failed · 0s | API error",
+            "invoices · shop | Finished · 0s | All tests pass",
+            "search · shop | Working 40% · updated 0s ago | Running tests",
+            "tidy · shop | Idle · 0s | fake"]
+    UNCONNECTED = [f"{n} isn't connected | Its agents aren't in this list. Choose this to try again."
+                   for n in ("attic", "cellar", "studio")]
+
+    def test_none(self):
+        prompts, _, _ = self.open_list({"studio": self.studio}, "No agents")
+        self.assertEqual(lines(prompts[0]), [
+            "No agents are running | An agent is listed once it reports its status to Rex", *self.UNCONNECTED[:2]])
+
+    def test_one_of_each_state(self):
+        self.one_of_each()
+        prompts, _, _ = self.open_list({}, None)
+        self.assertEqual(lines(prompts[0]), self.EACH + self.UNCONNECTED)
+
+    def test_two_machines(self):
+        self.one_of_each()
+        time.sleep(1.1)
+        self.studio.agent("api", "cache", dict(state="blocked", kind="question", msg="Which one?"))
+        self.studio.agent("api", "docs", dict(state="done"))
+        prompts, _, _ = self.open_list({"studio": self.studio}, None)
+        self.assertEqual(lines(prompts[0]), [
+            *self.EACH[:2], "cache · api · on studio | Has a question · 0s | Which one?",
+            "docs · api · on studio | Finished · 0s | fake", *self.EACH[2:], *self.UNCONNECTED[:2]])
+
+    def test_machine_that_does_not_answer(self):
+        self.one_of_each()
+        prompts, _, _ = self.open_list({"attic": None, "studio": self.studio}, "attic", None)
+        for prompt in prompts:  # the second is from choosing to try again
+            self.assertEqual(lines(prompt), self.EACH + [
+                self.UNCONNECTED[1], "attic didn't answer | Its agents aren't in this list. Choose this to try again."])
+            self.assertIn("attic didn't answer", prompt["title"])
+        self.assertLess(prompts[0]["seconds"], 3)
+
+    def test_machine_that_fails(self):
+        prompts, _, _ = self.open_list({"cellar": None}, None)
+        self.assertRegex(lines(prompts[0])[-1], r"^cellar couldn't be read \| .* try again\. Error: .+")
+
+    def test_go_to_tab_here(self):
+        self.one_of_each()
+        _, result, calls = self.open_list({}, "invoices")
+        view = self.home.view("shop")
+        window = next(w["window_id"] for w in view["windows"] if w["label"] == "invoices")
+        self.assert_selects(result, view["session_id"], window)
+        self.assertEqual(calls, [])
+
+    def test_go_to_pane_on_another_machine(self):
+        block = self.studio.agent("api", "cache", dict(state="done"))
+        self.studio.rex("split", "-s", "api", "-b", block, "--", "sleep", "600")  # takes the focus
+        self.assertNotEqual(self.studio.view("api")["windows"][0]["focused_block_id"], block)
+        _, result, calls = self.open_list({"studio": self.studio}, "cache")
+        view = self.studio.view("api")
+        self.assertEqual(view["windows"][0]["focused_block_id"], block)
+        self.assert_selects(result, view["session_id"], view["windows"][0]["window_id"])
+        self.assertEqual([c["method"] for c in calls], ["session.focus_block"])
+
+    def assert_selects(self, result, session, window):
+        self.assertIn({"action": "session.select", "args": {"session_id": session, "window_id": window}},
+                      [{k: a.get(k) for k in ("action", "args")} for a in result.get("client_actions") or [result]])
+
+    def test_unnamed_tab_and_several_records(self):
+        cwd = self.root / "checkout"
+        cwd.mkdir()
+        self.home.agent("shop", None, dict(state="done", msg="main part"), cwd=str(cwd))
+        self.home.agent("blog", None, dict(state="idle"), cwd=str(self.home.home))
+        self.home.agent("shop", "workers", dict(state="done", msg="main part"),
+                        dict(state="blocked", id="w1", msg="worker's question"))
+        prompts, _, _ = self.open_list({}, None)
+        self.assertEqual(lines(prompts[0])[:3], [
+            "workers · shop | Waiting for you · 0s | worker's question",
+            "checkout · shop | Finished · 0s | main part",
+            "blog | Idle · 0s | fake"])
+
+
+def show():
+    AgentsTest.setUpClass()
+    test = AgentsTest()
+    try:
+        test.one_of_each()
+        test.studio.agent("api", "cache", dict(state="blocked", kind="question", msg="Which one?"))
+        for name, servers in (("This machine only", {}), ("Two machines", {"studio": test.studio}),
+                              ("One doesn't answer", {"studio": test.studio, "attic": None})):
+            runs = [test.open_list(servers, None)[0][0] for _ in range(5)]
+            print(f"\n{name}: {', '.join(format(r['seconds'], '.2f') for r in runs)} s\n  [{runs[0]['title']}]")
+            for item in runs[0]["items"]:
+                print(f"  {item['title']:<34}{item.get('detail', ''):>32}\n      {item['subtitle']}")
+    finally:
+        AgentsTest.doClassCleanups()
+
+
+if __name__ == "__main__":
+    show() if "--show" in sys.argv else unittest.main()
