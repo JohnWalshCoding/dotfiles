@@ -798,7 +798,7 @@ def cmd_wait(config, rex, store, args):
     rec = find(store, args.name)
     deadline = time.time() + args.timeout if args.timeout is not None else float("inf")
     events, gone_since, down_since, disturbed, hinted = None, None, None, False, False
-    first = True
+    first, prompt = True, None
     try:
         while True:
             now = time.time()
@@ -816,6 +816,13 @@ def cmd_wait(config, rex, store, args):
             if tab:
                 gone_since = (gone_since or now) if tab["state"] in ("closed", "exited") else None
                 code, pause = verdict(rec, tab, now, gone_since, disturbed)
+                if code == EXIT_BLOCKED and args.past_prompts:
+                    code, pause = None, RECHECK
+                    # The time of the report doesn't count: agents may report the same prompt again.
+                    if prompt != (prompt := (tab["kind"], tab["msg"])):
+                        print(" ".join(f"{name_of(rec)} {describe(tab)}".split()), flush=True)
+                else:
+                    prompt = None
                 if code is not None:
                     print(f"{name_of(rec)} {'gone' if code == EXIT_GONE else describe(tab)}")
                     return code
@@ -1015,9 +1022,12 @@ def parser():
     c.add_argument("--json", action="store_true")
     c = command(cmd_wait, "wait", "wait until an agent is done, blocked or gone",
                 epilog=f"Exit status: 0 done, {EXIT_BLOCKED} blocked on a prompt, {EXIT_GONE} gone, "
-                       f"{EXIT_AGENT_ERROR} the agent reported an error, {EXIT_TIMEOUT} timed out.")
+                       f"{EXIT_AGENT_ERROR} the agent reported an error, {EXIT_TIMEOUT} timed out. "
+                       f"With --past-prompts, never {EXIT_BLOCKED}.")
     c.add_argument("name", metavar="NAME")
     c.add_argument("--timeout", type=positive(float), metavar="SECONDS")
+    c.add_argument("--past-prompts", action="store_true",
+                   help="keep waiting while the agent is blocked, printing a line each time it becomes blocked")
     c = command(cmd_capture, "capture", "print the end of an agent's screen and scrollback")
     c.add_argument("name", metavar="NAME")
     c.add_argument("-n", "--lines", type=positive(int), default=200, help="lines to print (default 200)")

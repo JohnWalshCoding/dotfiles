@@ -6,7 +6,7 @@ macOS shell, git, tmux and kitty configuration managed with [chezmoi](https://ww
 
 ```sh
 brew install chezmoi
-chezmoi init JohnWalshTempus
+chezmoi init JohnWalshCoding
 chezmoi diff
 chezmoi apply -v
 ```
@@ -16,13 +16,13 @@ chezmoi apply -v
 One-liner:
 
 ```sh
-sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply JohnWalshTempus
+sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply JohnWalshCoding
 ```
 
 Non-interactive:
 
 ```sh
-chezmoi init JohnWalshTempus --promptBool "work machine=false" --promptString "git name=Jane Doe,git email=jane@example.com"
+chezmoi init JohnWalshCoding --promptBool "work machine=false" --promptString "git name=Jane Doe,git email=jane@example.com"
 ```
 
 Add `--one-shot` to take a copy without keeping any chezmoi state.

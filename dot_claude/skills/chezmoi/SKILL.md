@@ -5,7 +5,7 @@ description: Sync John's dotfiles with chezmoi. Pull the latest from the dotfile
 
 # /chezmoi: pull and push dotfiles
 
-The source repo is `$(chezmoi source-path)` (usually `~/.local/share/chezmoi`). Its remote, `JohnWalshTempus/dotfiles`, is **public**. One source tree serves several kinds of machine:
+The source repo is `$(chezmoi source-path)` (usually `~/.local/share/chezmoi`). Its remote, `JohnWalshCoding/dotfiles`, is **public**. One source tree serves several kinds of machine:
 
 | Axis | Data key | Where it branches |
 |---|---|---|
