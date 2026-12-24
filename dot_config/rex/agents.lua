@@ -1,12 +1,19 @@
--- A list of the coding agents on every connected machine, whoever needs an answer first.
--- Choosing one goes to its tab. It only reads and jumps; it never types into an agent.
+-- A list of the coding agents on every connected machine, whoever needs an answer first, and then of
+-- the projects that have none. Choosing an agent goes to its tab. Choosing a project starts a
+-- coordinator there and goes to it. It never types into an agent.
 --
--- This file is used in two ways. init.lua loads it to define the action. The action then runs it
+-- This file is used in three ways. init.lua loads it to define the action. The action then runs it
 -- once per machine with `rex -S MACHINE do`, side by side, so that one that doesn't answer can be
--- given up on. (Calls through rex.server() wait their turn, and up to 10 seconds each.)
+-- given up on. (Calls through rex.server() wait their turn, and up to 10 seconds each.) To start a
+-- coordinator, it runs it on that project's machine with a `start` argument.
 --
 -- In an action, rex.call goes to the server of the session the app is showing, which may be another
 -- machine's. rex.exec always runs on this one. So anything about this machine goes through rex.exec.
+
+-- Settings. They apply on every machine, and ~ is the home directory there.
+local projects_folder = "~/projects"   -- each Git checkout in it is a project
+local claude = "claude"                -- looked for in ~/.local/bin and on the login shell's PATH
+local coordinator = "coordinator"      -- the agent to start, if ~/.claude/agents has it
 
 local terminal = "com.superlogical.terminal"
 
@@ -25,44 +32,184 @@ local function main_record(records)
   return best
 end
 
--- ---------------------------------------------------------------- run by `rex do`: one machine's agents
+-- ---------------------------------------------------------------- run by `rex do`: on one machine
 
-local function collect()
+local function sessions()
   local all, err = rex.call("session.attach_all", { event_scope = "session" })
   if not all then error(err, 0) end
-  local agents = {}
-  for _, session in ipairs(all.sessions or {}) do
-    -- A session or terminal may close while we look. Leave it out.
-    local view = rex.call("session.view", { session_id = session.session_id }) or {}
-    for _, window in ipairs(view.windows or {}) do
-      for _, layer in ipairs(window.layers or {}) do
-        for _, block in ipairs(layer.blocks or {}) do
-          local where = { session_id = session.session_id, block_id = block.block_id }
-          local status = block.creator_name == terminal and rex.block.call(terminal, "program_status", where)
-          local record = status and main_record(status.records or {})
-          if record then
-            -- Rex calls a tab nobody named "Window 1a2b3c4d". The agent's directory says more.
-            local name = window.label or ""
-            if name == "" or name:match("^Window %x+$") then
-              local process = rex.block.call(terminal, "process", where) or {}
-              local cwd = (process.foreground or process.child or {}).cwd
-              name = cwd ~= process.home and basename(cwd) or session.label
-            end
-            agents[#agents + 1] = {
-              name = name, project = session.label, record = record,
-              session_id = session.session_id, window_id = window.window_id, block_id = block.block_id,
-              focused = window.focused_block_id == block.block_id,
-            }
-          end
+  return all.sessions or {}
+end
+
+-- A session's terminals, each with its window. None if the session has closed.
+local function terminals(session)
+  local found, view = {}, rex.call("session.view", { session_id = session.session_id }) or {}
+  for _, window in ipairs(view.windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      for _, block in ipairs(layer.blocks or {}) do
+        if block.creator_name == terminal then
+          found[#found + 1] = { window = window, label = block.label,
+                                where = { session_id = session.session_id, block_id = block.block_id } }
         end
       end
     end
   end
-  return { agents = agents }
+  return found
+end
+
+local function place(term)
+  return { session_id = term.where.session_id, window_id = term.window.window_id, block_id = term.where.block_id,
+           focused = term.window.focused_block_id == term.where.block_id }
+end
+
+-- The projects with no agent running. Rex lists folders through a terminal; `where` says which.
+local function idle_projects(where, agents, open)
+  local function list(path, prefix)
+    local found = rex.block.call(terminal, "list_dir", {
+      session_id = where.session_id, block_id = where.block_id, path = path, prefix = prefix, files = prefix ~= nil })
+    return found and found.status == "ok" and found or { entries = {} }
+  end
+  local function has(path, name)
+    for _, entry in ipairs(list(path, name).entries or {}) do
+      if entry.name == name then return true end
+    end
+    return false
+  end
+
+  local folder = list(projects_folder)
+  local busy = {}
+  for _, agent in ipairs(agents) do
+    if agent.running then
+      busy[agent.project] = true
+      local inside = folder.path and agent.cwd and agent.cwd:sub(1, #folder.path + 1) == folder.path .. "/"
+      if inside then busy[agent.cwd:sub(#folder.path + 2):match("^[^/]+") or ""] = true end
+    end
+  end
+
+  local projects = {}
+  for _, entry in ipairs(folder.entries or {}) do
+    local name = entry.name
+    if name:sub(1, 1) ~= "." and not busy[name] and has(folder.path .. "/" .. name, ".git") then
+      projects[#projects + 1] = { name = name, path = folder.path .. "/" .. name, open = open[name] or false }
+    end
+  end
+  if #projects > 0 then
+    local agent = has("~/.claude/agents", coordinator .. ".md")
+    for _, project in ipairs(projects) do project.coordinator = agent end
+  end
+  return projects
+end
+
+local function collect()
+  local agents, open, somewhere = {}, {}, nil
+  for _, session in ipairs(sessions()) do
+    open[session.label] = true
+    -- A session or terminal may close while we look. Leave it out.
+    for _, term in ipairs(terminals(session)) do
+      somewhere = somewhere or term.where
+      local status = rex.block.call(terminal, "program_status", term.where)
+      local record = status and main_record(status.records or {})
+      if record then
+        local process = rex.block.call(terminal, "process", term.where) or {}
+        local cwd = (process.foreground or process.child or {}).cwd
+        -- Rex calls a tab nobody named "Window 1a2b3c4d". The agent's directory says more.
+        local name = term.window.label or ""
+        if name == "" or name:match("^Window %x+$") then
+          name = cwd ~= process.home and basename(cwd) or session.label
+        end
+        local agent = place(term)
+        agent.name, agent.project, agent.record, agent.cwd = name, session.label, record, cwd
+        -- "Finished" and "Failed" stay after the program quits, when something else is in the foreground.
+        agent.running = not (record.owner and process.foreground) or record.owner.pid == process.foreground.pid
+        agents[#agents + 1] = agent
+      end
+    end
+  end
+
+  local projects
+  if somewhere then
+    projects = idle_projects(somewhere, agents, open)
+  else
+    -- Nothing is open here, so there's no terminal to list folders through. Open one for a moment.
+    local made = rex.call("session.create", { label = "looking for projects", initial_windows = { {
+      layout = rex.layout.block{ flavor = terminal .. ".shell",
+                                 options = { shell = "none", login = false, command = { "/bin/sh" } } } } } })
+    if made then
+      sessions()  -- attaches to it
+      projects = idle_projects({ session_id = made.session_id, block_id = made.initial_windows[1].block_ids[1] }, {}, {})
+      rex.call("session.destroy", { session_id = made.session_id })
+    end
+  end
+  return { agents = agents, projects = projects }
+end
+
+-- Runs Claude and then becomes an ordinary shell. Rex starts this directly, so the terminal's own process
+-- is /bin/sh until Claude quits. It runs with -i, so Claude is the foreground program, as it is when typed
+-- at a prompt, and `fg` brings it back if it is suspended. (On a Mac, `set -m` isn't enough for that.)
+-- The printf takes Claude's last status off the agent list.
+local wrapper = [[
+PATH="$HOME/.local/bin:$PATH"
+"$SHELL" -lc "exec $*"
+while fg 2>/dev/null; do :; done
+printf '\033]7501;state=clear\033\\'
+exec "$SHELL" -l]]
+
+-- Starts Claude in a project, in its session if that is open, and says where. If a tab started here is
+-- still running Claude, which may not have reported its status yet, says where that is instead.
+local function start_in(project)
+  local name = project.coordinator and coordinator or "claude"
+  local command = { "/bin/sh", "-ic", wrapper, "sh", claude }
+  if project.coordinator then command[6], command[7] = "--agent", coordinator end
+  local layout = rex.layout.block{
+    flavor = terminal .. ".shell",
+    options = { shell = "none", login = false, cwd = project.path, command = command },
+  }
+  layout.block.label = name
+
+  -- Two of these at once use the same key, so Rex makes one tab and tells both about it. Rex remembers
+  -- keys for a while, so after a quick restart it may name an old tab. Then try the next key.
+  local problem
+  for attempt = 1, 20 do
+    local session, before = nil, {}
+    for _, s in ipairs(sessions()) do
+      if s.label == project.name then
+        session = session or s
+        for _, term in ipairs(terminals(s)) do
+          before[term.window.window_id] = true
+          if term.label == name then
+            local process = rex.block.call(terminal, "process", term.where) or {}
+            -- A terminal that is only just starting has no foreground program yet.
+            if not process.foreground or (process.child or {}).argv0 == "/bin/sh" then return place(term) end
+          end
+        end
+      end
+    end
+
+    local key = "start " .. attempt .. " " .. project.path:sub(-100)
+    local window, made = { window_label = name, layout = layout }, nil
+    if session then
+      window.session_id, window.idempotency_key = session.session_id, key
+      made, problem = rex.call("session.new_window", window)
+    else
+      made, problem = rex.call("session.create",
+        { label = project.name, idempotency_key = key, initial_windows = { window } })
+      session = made
+      made = made and made.initial_windows[1]
+    end
+    if not made then break end
+    if not before[made.window_id] then
+      for _, term in ipairs(terminals(session)) do
+        if term.window.window_id == made.window_id then return place(term) end
+      end
+    end
+  end
+  error(problem or "Rex didn't open a new tab", 0)
 end
 
 -- Only scripts have rex.sleep.
-if rex.sleep then return collect() end
+if rex.sleep then
+  if rex.args and rex.args.start then return start_in(rex.args.start) end
+  return collect()
+end
 
 -- ---------------------------------------------------------------- loaded by init.lua: the action
 
@@ -135,7 +282,8 @@ local function answer_of(handle, patience)
   return nil, "couldn't be read", result.stderr:match("[^\n]+") or "The rex command gave no reason"
 end
 
--- Every agent, and the machines that couldn't be asked. Waits about `patience` seconds for them at most.
+-- Every agent, the projects without one, and the machines that couldn't be asked. Waits about `patience`
+-- seconds for them at most.
 local function gather(patience)
   local this, problem, reason = answer_of(start(nil, "do", "--json", "-e",
     "return { host_id = rex.call('server.status').host_id, hosts = (rex.call('hosts.list') or {}).hosts }"), patience)
@@ -157,7 +305,7 @@ local function gather(patience)
     end
   end
 
-  local agents, waited = {}, patience
+  local agents, projects, waited = {}, {}, patience
   for _, machine in ipairs(asked) do
     local answer, why, reason = answer_of(machine.handle, patience)
     if answer then
@@ -166,6 +314,16 @@ local function gather(patience)
         agent.rank = order[agent.record.state] or order.idle
         agent.since = parse_time(agent.record.updated_at) or 0
         agents[#agents + 1] = agent
+      end
+      local here = answer.projects or {}
+      table.sort(here, function(a, b)
+        local x, y = a.name:lower(), b.name:lower()
+        if x ~= y then return x < y end
+        return a.name < b.name
+      end)
+      for _, project in ipairs(here) do
+        project.host = machine.host
+        projects[#projects + 1] = project
       end
     else
       missing[#missing + 1] = { host = machine.host or "This Mac", why = why,
@@ -184,10 +342,10 @@ local function gather(patience)
     end
     return a.block_id < b.block_id
   end)
-  return agents, missing
+  return agents, projects, missing
 end
 
-local function rows(agents, missing)
+local function rows(agents, projects, missing)
   local now, items = os.time(), {}
   for i, agent in ipairs(agents) do
     local title = agent.name
@@ -200,9 +358,18 @@ local function rows(agents, missing)
     items[1] = { id = "none", title = "No agents are running",
                  subtitle = "An agent is listed once it reports its status to Rex" }
   end
+  for i, project in ipairs(projects) do
+    items[#items + 1] = {
+      id = "start " .. i,
+      title = project.name .. (project.host and " · on " .. project.host or ""),
+      detail = project.coordinator and "Start a coordinator" or "Start plain Claude",
+      subtitle = (project.open and "New tab in its open session" or "Not open yet")
+        .. (project.coordinator and "" or ". This machine has no coordinator agent file"),
+    }
+  end
   for _, m in ipairs(missing) do
     items[#items + 1] = { id = "missing " .. m.host, title = m.host .. " " .. m.why,
-                          subtitle = "Its agents aren't in this list. Choose this to see why." }
+                          subtitle = "Its agents and projects aren't in this list. Choose this to see why." }
   end
   return items
 end
@@ -229,16 +396,26 @@ local function go_to(agent)
   rex.client.queue("session.select", { session_id = agent.session_id, window_id = agent.window_id })
 end
 
+local function start_and_go(project)
+  local place, why, reason = answer_of(start(project.host, "do", this_file, "--json",
+    "--args", rex.json.encode({ start = project })), 10)
+  if not place then
+    error("couldn't start Claude in " .. project.name .. ": " .. (reason or "Rex " .. why), 0)
+  end
+  place.host = project.host
+  go_to(place)
+end
+
 rex.action{
   name        = "agents",
   title       = "Go to Agent…",
-  description = "List the coding agents on every connected machine, whoever needs you first",
+  description = "List the coding agents on every connected machine, whoever needs you first, or start one in a project",
   category    = "Agents",
-  keywords    = "claude codex status blocked waiting done switch",
+  keywords    = "claude codex status blocked waiting done switch project start coordinator",
   args        = { list = "boolean?" },  -- return the rows instead of asking
   run         = function(ctx, args)
-    local agents, missing = gather(2)
-    if args.list then return rows(agents, missing) end
+    local agents, projects, missing = gather(2)
+    if args.list then return rows(agents, projects, missing) end
 
     local problem, tried  -- the machine being explained, and whether we just tried it again
     while true do
@@ -252,7 +429,7 @@ rex.action{
         local host = problem.host
         problem, tried = nil, id == "again"
         if tried then
-          agents, missing = gather(6)
+          agents, projects, missing = gather(6)
           for _, m in ipairs(missing) do
             if m.host == host then problem = m end
           end
@@ -261,9 +438,11 @@ rex.action{
         local notes = {}
         for i, m in ipairs(missing) do notes[i] = m.host .. " " .. m.why end
         local id = pick{ title = "Agents" .. (#notes > 0 and " (" .. table.concat(notes, ", ") .. ")" or ""),
-                         placeholder = "Go to agent", items = rows(agents, missing) }
+                         placeholder = "Go to agent or project", items = rows(agents, projects, missing) }
         if id == nil or id == "none" then return end
         if agents[tonumber(id)] then return go_to(agents[tonumber(id)]) end
+        local project = projects[tonumber(id:match("^start (%d+)$"))]
+        if project then return start_and_go(project) end
         tried = false
         for _, m in ipairs(missing) do
           if id == "missing " .. m.host then problem = m end

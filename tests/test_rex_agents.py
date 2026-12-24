@@ -23,6 +23,15 @@ CONFIG = Path(__file__).resolve().parent.parent / "dot_config/rex"
 REX = shutil.which("rex")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("REX")}
 
+# Stands in for Claude. It notes how it was started, reports a status unless told not to, and quits on Return.
+FAKE_CLAUDE = r"""#!/bin/sh
+echo "$PWD: $*" >> "$HOME/started"
+[ -e "$HOME/silent" ] || printf '\033]7501;state=done:app=fake\033\\'
+[ -e "$HOME/suspend" ] && kill -STOP $$
+echo ready
+read -r _
+"""
+
 
 class Server:
     """A Rex server of our own, in its own home directory. That is where the rex command looks for the server
@@ -36,6 +45,15 @@ class Server:
         self.env = ENV | {"HOME": str(self.home), "REX_SERVER": self.address, "TZ": zone}
         conf = root / name
         shutil.copytree(CONFIG, conf)
+        # Another name, so that no mistake here can start the real Claude.
+        self.agents_lua = conf / "agents.lua"
+        code = self.agents_lua.read_text()
+        assert code.count('local claude = "claude"') == 1
+        self.agents_lua.write_text(code.replace('local claude = "claude"', 'local claude = "fake-claude"'))
+        fake = self.home / ".local/bin/fake-claude"
+        fake.parent.mkdir(parents=True)
+        fake.write_text(FAKE_CLAUDE)
+        fake.chmod(0o755)
         with open(conf / "init.lua", "a") as f:
             f.write(config)
         self.log = open(root / f"{name}.log", "w")
@@ -69,8 +87,7 @@ class Server:
         """Opens a tab whose program sends these reports and then waits. Returns once Rex has them."""
         codes = "".join(report(**r) for r in reports)
         command = ["--", "/bin/sh", "-c", 'printf %s "$1"; exec sleep 600', "agent", codes]
-        labels = [s["label"] for s in json.loads(self.rex("ls", "--json").stdout).get("sessions") or []]
-        if project in labels:
+        if project in self.labels():
             made = self.rex("window", "new", "-s", project, "-c", cwd, "--json", *([name] if name else []), *command)
             block = json.loads(made.stdout)["block_ids"][0]
         else:
@@ -87,9 +104,31 @@ class Server:
             time.sleep(0.05)
         raise RuntimeError("the fake agent's status never arrived")
 
+    def labels(self):
+        return [s["label"] for s in json.loads(self.rex("ls", "--json").stdout).get("sessions") or []]
+
     def clear(self):
         for session in json.loads(self.rex("ls", "--json").stdout).get("sessions") or []:
             self.rex("kill", session["session_id"])
+        shutil.rmtree(self.home / "projects", ignore_errors=True)
+        shutil.rmtree(self.home / ".claude", ignore_errors=True)
+        for name in ("started", "silent", "suspend"):
+            (self.home / name).unlink(missing_ok=True)
+
+    def add_projects(self, *names, coordinator=True):
+        for name in names:
+            (self.home / "projects" / name / ".git").mkdir(parents=True)
+        if coordinator:
+            (self.home / ".claude/agents").mkdir(parents=True, exist_ok=True)
+            (self.home / ".claude/agents/coordinator.md").touch()
+
+    def started(self):
+        """How the fake Claude was started, each time: folder and arguments."""
+        log = self.home / "started"
+        return [line.replace(str(self.home), "~") for line in log.read_text().splitlines()] if log.exists() else []
+
+    def screen(self, project, block):
+        return self.rex("capture", "-s", project, "-b", block, "--trim").stdout
 
 
 def report(state, msg="", **keys):
@@ -239,7 +278,7 @@ class AgentsTest(unittest.TestCase):
             "invoices · shop | Finished · 0s | All tests pass",
             "search · shop | Working 40% · updated 0s ago | Running tests",
             "tidy · shop | Idle · 0s | fake"]
-    UNCONNECTED = [f"{n} isn't connected | Its agents aren't in this list. Choose this to see why."
+    UNCONNECTED = [f"{n} isn't connected | Its agents and projects aren't in this list. Choose this to see why."
                    for n in ("attic", "cellar", "studio")]
 
     def test_none(self):
@@ -268,7 +307,7 @@ class AgentsTest(unittest.TestCase):
                                        "attic", "Back", "attic", "Try again", "Back", None)
         for prompt in (prompts[0], prompts[2], prompts[5]):
             self.assertEqual(lines(prompt), self.EACH + [
-                self.UNCONNECTED[1], "attic didn't answer | Its agents aren't in this list. Choose this to see why."])
+                self.UNCONNECTED[1], "attic didn't answer | Its agents and projects aren't in this list. Choose this to see why."])
             self.assertIn("attic didn't answer", prompt["title"])
         self.assertEqual([prompts[i]["title"] for i in (1, 3, 4)],
                          ["attic didn't answer"] * 2 + ["attic still didn't answer"])
@@ -383,6 +422,195 @@ class AgentsTest(unittest.TestCase):
             "checkout · shop | Finished · 0s | main part",
             "blog | Idle · 0s | fake"])
 
+    # ---- projects
+
+    NEW = "Start a coordinator | Not open yet"
+    TAB = "Start a coordinator | New tab in its open session"
+
+    def project_rows(self, servers=None, **keys):
+        prompts, _, _ = self.open_list(servers or {}, None, **keys)
+        return [line for line in lines(prompts[0]) if "| Start " in line]
+
+    def until(self, check):
+        for _ in range(100):
+            if check():
+                return
+            time.sleep(0.05)
+        self.fail("it never happened")
+
+    def tab(self, server, project, name="coordinator"):
+        """The session's ID, the tab's ID and its pane's ID. There must be one tab with this name."""
+        view = server.view(project)
+        window, = [w for w in view["windows"] if w["label"] == name]
+        return view["session_id"], window["window_id"], window["focused_block_id"]
+
+    def assert_started(self, server, result, project, times=1):
+        session, window, block = self.tab(server, project)
+        self.assert_selects(result, session, window)
+        self.until(lambda: "ready" in server.screen(project, block))
+        self.assertEqual(server.started(), [f"~/projects/{project}: --agent coordinator"] * times)
+        return block
+
+    def quit_claude(self, server, project, block):
+        server.rex("send-key", "-s", project, "-b", block, "enter")
+        self.until(lambda: json.loads(server.rex("block", "call", "-s", project, "-b", block, "process").stdout)
+                   ["child"]["argv0"] != "/bin/sh")
+
+    def test_start_in_a_project_that_is_not_open(self):
+        self.home.add_projects("shop", "Blog", "api")
+        prompts, result, calls = self.open_list({}, "shop")
+        self.assertEqual(lines(prompts[0]), [
+            "No agents are running | An agent is listed once it reports its status to Rex",
+            f"api | {self.NEW}", f"Blog | {self.NEW}", f"shop | {self.NEW}", *self.UNCONNECTED])
+        self.assert_started(self.home, result, "shop")
+        self.assertEqual(self.home.labels(), ["shop"])
+        self.assertEqual(len(self.home.view("shop")["windows"]), 1)
+        self.assertEqual(calls, [])
+
+    def test_start_in_an_open_session(self):
+        self.home.add_projects("shop")
+        self.home.rex("new", "shop", "--window", "notes")
+        self.assertEqual(self.project_rows(), [f"shop | {self.TAB}"])
+        _, result, _ = self.open_list({}, "shop")
+        self.assert_started(self.home, result, "shop")
+        self.assertEqual(self.home.labels(), ["shop"])
+        self.assertEqual([w["label"] for w in self.home.view("shop")["windows"]], ["notes", "coordinator"])
+
+    def test_no_start_row_where_an_agent_is_running(self):
+        self.home.add_projects("shop", "blog", "api")
+        self.home.agent("shop", "fix-login", dict(state="done"))
+        self.home.agent("scratch", "draft", dict(state="idle"), cwd=str(self.home.home / "projects/blog"))
+        prompts, _, _ = self.open_list({}, None)
+        self.assertEqual(sorted(lines(prompts[0])[:2]),
+                         ["draft · scratch | Idle · 0s | fake", "fix-login · shop | Finished · 0s | fake"])
+        self.assertEqual(lines(prompts[0])[2:], [f"api | {self.NEW}", *self.UNCONNECTED])
+
+    def test_start_row_when_only_the_status_of_an_agent_is_left(self):
+        self.home.add_projects("shop")
+        # A job of its own, as when typed at a prompt. It reports and quits.
+        made = self.home.rex("new", "shop", "--window", "old", "--json", "--", "/bin/sh", "-c",
+                             'set -m; /bin/sh -c "printf %s \'$1\'; sleep 0.2"; exec sleep 600', "sh", report("done"))
+        block = json.loads(made.stdout)["initial_windows"][0]["block_ids"][0]
+        self.home.wait_for_status("shop", block)
+        self.until(lambda: self.project_rows() == [f"shop | {self.TAB}"])
+
+    def test_shell_and_second_start_after_quitting(self):
+        self.home.add_projects("shop")
+        _, result, _ = self.open_list({}, "shop")
+        first = self.assert_started(self.home, result, "shop")
+        self.assertEqual(self.project_rows(), [])
+        self.quit_claude(self.home, "shop", first)
+        self.home.rex("send", "-s", "shop", "-b", first, 'echo "in ${PWD##*/}, $((6 * 7))"')
+        self.home.rex("send-key", "-s", "shop", "-b", first, "enter")
+        self.until(lambda: "in shop, 42" in self.home.screen("shop", first))
+        prompts, _, _ = self.open_list({}, None)
+        self.assertEqual(lines(prompts[0])[1:2], [f"shop | {self.TAB}"])  # and no agent row
+
+        # Rex still remembers the first request. This must not lead to the old tab.
+        self.open_list({}, "shop")
+        self.until(lambda: len(self.home.started()) == 2)
+        self.assertEqual([w["label"] for w in self.home.view("shop")["windows"]], ["coordinator"] * 2)
+
+        # The same after the session is closed.
+        self.home.rex("kill", "shop")
+        _, result, _ = self.open_list({}, "shop")
+        self.assert_started(self.home, result, "shop", times=3)
+
+    def test_choosing_twice_starts_one(self):
+        self.home.add_projects("shop")
+        (self.home.home / "silent").touch()  # as in the seconds before Claude's first report
+        _, first, _ = self.open_list({}, "shop")
+        self.assert_started(self.home, first, "shop")
+        _, second, _ = self.open_list({}, "shop")
+        self.assert_started(self.home, second, "shop")
+
+    def test_starting_twice_at_once_starts_one(self):
+        for already_open in (False, True):
+            with self.subTest(already_open=already_open):
+                self.home.add_projects("shop")
+                if already_open:
+                    self.home.rex("new", "shop", "--window", "notes")
+                project = {"name": "shop", "path": str(self.home.home / "projects/shop"), "coordinator": True}
+                runs = [subprocess.Popen(
+                    [REX, "--autostart=false", "do", str(self.home.agents_lua), "--args", json.dumps({"start": project})],
+                    env=self.home.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) for _ in range(6)]
+                places = {run.communicate()[0] for run in runs}
+                self.assertEqual(len(places), 1)
+                self.assertEqual(json.loads(places.pop())["window_id"], self.tab(self.home, "shop")[1])
+                self.until(self.home.started)
+                self.assertEqual(len(self.home.started()), 1)
+                self.home.clear()
+
+    def test_start_on_another_machine(self):
+        self.home.add_projects("shop")
+        self.studio.add_projects("shop", "api")
+        self.studio.rex("new", "api", "--window", "notes")
+        servers = {"studio": self.studio}
+        self.assertEqual(self.project_rows(servers), [
+            f"shop | {self.NEW}", f"api · on studio | {self.TAB}", f"shop · on studio | {self.NEW}"])
+        _, result, _ = self.open_list(servers, "shop · on studio")
+        self.assert_started(self.studio, result, "shop")
+        self.assertEqual((self.home.labels(), self.home.started()), ([], []))
+
+    def test_start_while_showing_another_machine(self):
+        self.home.add_projects("shop")
+        self.studio.add_projects("api", "docs")
+        self.studio.rex("new", "api", "--window", "notes")
+        servers, showing = {"studio": self.studio}, ("studio", "api")
+        self.assertEqual(self.project_rows(servers, showing=showing), self.project_rows(servers))
+        _, result, _ = self.open_list(servers, "shop", showing=showing)  # on this Mac
+        self.assert_started(self.home, result, "shop")
+        _, result, _ = self.open_list(servers, "api", showing=showing)  # on the machine being shown
+        self.assert_started(self.studio, result, "api")
+        self.assertEqual((self.home.labels(), self.studio.labels()), (["shop"], ["api"]))
+
+    def test_looking_leaves_nothing_behind(self):
+        self.studio.add_projects("api")
+        self.assertEqual(self.project_rows({"studio": self.studio}), [f"api · on studio | {self.NEW}"])
+        self.assertEqual((self.home.labels(), self.studio.labels()), ([], []))
+
+    def test_no_projects_folder(self):
+        self.home.add_projects()
+        self.home.agent("shop", "invoices", dict(state="done"))
+        prompts, _, _ = self.open_list({}, None)
+        self.assertEqual(lines(prompts[0]), ["invoices · shop | Finished · 0s | fake", *self.UNCONNECTED])
+
+    def test_no_coordinator_file(self):
+        self.home.add_projects("shop", coordinator=False)
+        prompts, result, _ = self.open_list({}, "shop")
+        self.assertEqual(lines(prompts[0])[1],
+                         "shop | Start plain Claude | Not open yet. This machine has no coordinator agent file")
+        session, window, _ = self.tab(self.home, "shop", "claude")
+        self.assert_selects(result, session, window)
+        self.until(self.home.started)
+        self.assertEqual(self.home.started(), ["~/projects/shop: "])
+
+    def test_folders_that_are_not_projects(self):
+        self.home.add_projects("shop", ".hidden", "two words")
+        (self.home.home / "projects/downloads").mkdir()
+        (self.home.home / "projects/lookalike/.github").mkdir(parents=True)
+        (self.home.home / "projects/notes.txt").touch()
+        self.assertEqual(self.project_rows(), [f"shop | {self.NEW}", f"two words | {self.NEW}"])
+        self.open_list({}, "two words")
+        self.until(self.home.started)
+        self.assertEqual(self.home.started(), ["~/projects/two words: --agent coordinator"])
+
+    def test_suspending_claude_does_not_lose_it(self):
+        self.home.add_projects("shop")
+        (self.home.home / "suspend").touch()
+        _, result, _ = self.open_list({}, "shop")
+        self.assert_started(self.home, result, "shop")  # "ready" comes after it was suspended
+
+    def test_start_that_fails(self):
+        self.home.add_projects("shop")
+        app = App(self.home, {})
+        self.addCleanup(app.close)
+        broken = self.home.agents_lua.read_text()
+        self.addCleanup(self.home.agents_lua.write_text, broken)
+        app.before_choice["shop"] = lambda: self.home.agents_lua.write_text('error("no room", 0)')
+        with self.assertRaisesRegex(RuntimeError, "couldn't start Claude in shop: .*no room"):
+            app.run_action("shop")
+
 
 def show():
     AgentsTest.setUpClass()
@@ -390,6 +618,8 @@ def show():
     try:
         test.one_of_each()
         test.studio.agent("api", "cache", dict(state="blocked", kind="question", msg="Which one?"))
+        test.home.add_projects("shop", "garden", "recipes")
+        test.studio.add_projects("api", "garden", "weather", coordinator=False)
         for name, servers in (("This machine only", {}), ("Two machines", {"studio": test.studio}),
                               ("One doesn't answer", {"studio": test.studio, "attic": None})):
             runs = [test.open_list(servers, None)[0][0] for _ in range(5)]
