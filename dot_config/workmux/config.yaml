@@ -2,6 +2,8 @@ worktree_dir: ~/Dev/worktrees
 agents:
   cc-coord: "claude --agent coordinator"
   cc-impl: "claude --agent implementer"
+  cx-coord: "codex-effort coordinator"
+  cx-impl: "codex-effort implementer"
 nerdfont: true
 sidebar:
   templates:

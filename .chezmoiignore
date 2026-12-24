@@ -5,6 +5,9 @@ LICENSE
 .config/workmux
 .config/workmux/**
 {{- end }}
+{{- if not (stat (joinPath .chezmoi.homeDir ".local/bin/codex-effort")) }}
+.zsh/codex-workflow.zsh
+{{- end }}
 {{- if ne .chezmoi.os "darwin" }}
 .tmux/bin
 .tmux/bin/**
