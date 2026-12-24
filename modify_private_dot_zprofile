@@ -1,0 +1,11 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Keeps whatever this machine already has in ~/.zprofile and adds one line at the end.
+       private_, because the content isn't ours and could be readable only by its owner. */ -}}
+{{- $line := `export PATH="$HOME/.local/bin:$PATH"` -}}
+{{- $old := .chezmoi.stdin -}}
+{{- $old -}}
+{{- if not (has $line (splitList "\n" $old)) -}}
+{{-   if and $old (not (hasSuffix "\n" $old)) }}{{ "\n" }}{{ end -}}
+# Login shells that aren't interactive, such as Rex tabs that run a command, don't read ~/.zshrc.
+{{ $line }}
+{{ end -}}
