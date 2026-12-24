@@ -4,6 +4,9 @@
 -- This file is used in two ways. init.lua loads it to define the action. The action then runs it
 -- once per machine with `rex -S MACHINE do`, side by side, so that one that doesn't answer can be
 -- given up on. (Calls through rex.server() wait their turn, and up to 10 seconds each.)
+--
+-- In an action, rex.call goes to the server of the session the app is showing, which may be another
+-- machine's. rex.exec always runs on this one. So anything about this machine goes through rex.exec.
 
 local terminal = "com.superlogical.terminal"
 
@@ -101,12 +104,12 @@ local function describe(record, now)
   return text .. " · " .. (record.state == "working" and "updated " .. time .. " ago" or time)
 end
 
--- Starts this file on a server. `host` is a label from Rex's host list, or nil for this machine.
-local function start(endpoint, host)
-  local args = { "--autostart=false", "do", this_file, "--json" }
+-- Starts a rex command. `host` is a label from Rex's host list, or nil for this machine.
+local function start(host, ...)
+  local args = { "--autostart=false", ... }
   if host then table.insert(args, 1, host); table.insert(args, 1, "-S") end
-  -- Labels are looked up in this server's host list. The other two would aim at a pane that isn't there.
-  local opts = { env = { REX_SERVER = endpoint, REX_BLOCK = false, REX_SESSION = false } }
+  -- Without these, rex uses this machine's own server and its host list.
+  local opts = { env = { REX_SERVER = false, REX_BLOCK = false, REX_SESSION = false } }
   local home = os.getenv("HOME") or ""
   local handle, err
   for _, program in ipairs{
@@ -120,37 +123,43 @@ local function start(endpoint, host)
   error("couldn't run the rex command: " .. tostring(err), 0)
 end
 
--- Every agent, and the machines that couldn't be asked. Waits about `patience` seconds at most.
+-- What a command started above returned, or nil and why there's nothing.
+local function answer_of(handle, patience)
+  local result = handle:wait(patience)
+  if not result then
+    handle:kill()
+    return nil, "didn't answer"
+  end
+  local answer = result.ok and rex.json.decode(result.stdout)
+  if answer then return answer end
+  return nil, "couldn't be read", result.stderr:match("[^\n]+") or "The rex command gave no reason"
+end
+
+-- Every agent, and the machines that couldn't be asked. Waits about `patience` seconds for them at most.
 local function gather(patience)
-  local status, err = rex.call("server.status")
-  if not status then error(err, 0) end
-  local endpoint
-  for _, listener in ipairs(status.listeners or {}) do
-    if listener.primary then endpoint = listener.endpoint end
+  local this, problem, reason = answer_of(start(nil, "do", "--json", "-e",
+    "return { host_id = rex.call('server.status').host_id, hosts = (rex.call('hosts.list') or {}).hosts }"), patience)
+  if not this then
+    error("this Mac's Rex server " .. problem .. (reason and ": " .. reason or ""), 0)
   end
 
   local connected = {}
   for _, label in ipairs(rex.servers()) do connected[label] = true end
-  local asked, missing = { { handle = start(endpoint) } }, {}
-  for _, host in ipairs((rex.call("hosts.list") or {}).hosts or {}) do
-    if host.host_id and host.host_id == status.host_id then
+  local asked, missing = { { handle = start(nil, "do", this_file, "--json") } }, {}
+  for _, host in ipairs(this.hosts or {}) do
+    if host.host_id and host.host_id == this.host_id then
       -- This machine, saved as a host.
     elseif connected[host.label] then
-      asked[#asked + 1] = { host = host.label, handle = start(endpoint, host.label) }
+      asked[#asked + 1] = { host = host.label, handle = start(host.label, "do", this_file, "--json") }
     else
-      missing[#missing + 1] = { host = host.label, why = "isn't connected" }
+      missing[#missing + 1] = { host = host.label, why = "isn't connected",
+                                reason = "To connect it, run Connect Host… from the command palette" }
     end
   end
 
-  local agents = {}
+  local agents, waited = {}, patience
   for _, machine in ipairs(asked) do
-    local result = machine.handle:wait(patience)
-    if not result then
-      -- They all started together, so the rest have had their time too.
-      patience = 0.05
-      machine.handle:kill()
-    end
-    local answer = result and result.ok and rex.json.decode(result.stdout)
+    local answer, why, reason = answer_of(machine.handle, patience)
     if answer then
       for _, agent in ipairs(answer.agents or {}) do
         agent.host = machine.host
@@ -159,9 +168,10 @@ local function gather(patience)
         agents[#agents + 1] = agent
       end
     else
-      missing[#missing + 1] = { host = machine.host or "This machine",
-                                why = result and "couldn't be read" or "didn't answer",
-                                reason = result and result.stderr:match("[^\n]+") }
+      missing[#missing + 1] = { host = machine.host or "This Mac", why = why,
+                                reason = reason or "No answer in " .. waited .. " seconds" }
+      -- They all started together, so the rest have had their time too.
+      if not reason then patience = 0.05 end
     end
   end
 
@@ -192,17 +202,29 @@ local function rows(agents, missing)
   end
   for _, m in ipairs(missing) do
     items[#items + 1] = { id = "missing " .. m.host, title = m.host .. " " .. m.why,
-                          subtitle = "Its agents aren't in this list. Choose this to try again."
-                            .. (m.reason and " " .. m.reason or "") }
+                          subtitle = "Its agents aren't in this list. Choose this to see why." }
   end
   return items
+end
+
+-- Shows a list. Returns the chosen row's id, or nil if it was closed.
+local function pick(question)
+  local id, why, detail = rex.ui.pick(question)
+  if id == nil and why ~= "cancelled" and why ~= "timeout" then
+    error("couldn't show the list: " .. (detail or why), 0)
+  end
+  return id
 end
 
 local function go_to(agent)
   if not agent.focused then
     -- One pane of several. session.select only takes a tab, so focus the pane first. If that fails, the tab will do.
-    local server = agent.host and rex.server(agent.host) or rex
-    server.call("session.focus_block", { session_id = agent.session_id, block_id = agent.block_id })
+    local pane = { session_id = agent.session_id, block_id = agent.block_id }
+    if agent.host then
+      rex.server(agent.host).call("session.focus_block", pane)
+    else
+      answer_of(start(nil, "api", "call", "session.focus_block", rex.json.encode(pane)), 2)
+    end
   end
   rex.client.queue("session.select", { session_id = agent.session_id, window_id = agent.window_id })
 end
@@ -215,23 +237,38 @@ rex.action{
   keywords    = "claude codex status blocked waiting done switch",
   args        = { list = "boolean?" },  -- return the rows instead of asking
   run         = function(ctx, args)
-    local patience = 2
-    while true do
-      local agents, missing = gather(patience)
-      local items = rows(agents, missing)
-      if args.list then return items end
+    local agents, missing = gather(2)
+    if args.list then return rows(agents, missing) end
 
-      local notes = {}
-      for i, m in ipairs(missing) do notes[i] = m.host .. " " .. m.why end
-      local title = "Agents" .. (#notes > 0 and " (" .. table.concat(notes, ", ") .. ")" or "")
-      local id, why, detail = rex.ui.pick{ title = title, placeholder = "Go to agent", items = items }
-      if id == nil then
-        if why ~= "cancelled" and why ~= "timeout" then error("couldn't show the list: " .. (detail or why), 0) end
-        return
+    local problem, tried  -- the machine being explained, and whether we just tried it again
+    while true do
+      if problem then
+        local id = pick{
+          title = problem.host .. (tried and " still " or " ") .. problem.why,
+          items = { { id = "back", title = "Back to the list", subtitle = problem.reason },
+                    { id = "again", title = "Try again", subtitle = "Waits up to 6 seconds" } },
+        }
+        if id == nil then return end
+        local host = problem.host
+        problem, tried = nil, id == "again"
+        if tried then
+          agents, missing = gather(6)
+          for _, m in ipairs(missing) do
+            if m.host == host then problem = m end
+          end
+        end
+      else
+        local notes = {}
+        for i, m in ipairs(missing) do notes[i] = m.host .. " " .. m.why end
+        local id = pick{ title = "Agents" .. (#notes > 0 and " (" .. table.concat(notes, ", ") .. ")" or ""),
+                         placeholder = "Go to agent", items = rows(agents, missing) }
+        if id == nil or id == "none" then return end
+        if agents[tonumber(id)] then return go_to(agents[tonumber(id)]) end
+        tried = false
+        for _, m in ipairs(missing) do
+          if id == "missing " .. m.host then problem = m end
+        end
       end
-      if agents[tonumber(id)] then return go_to(agents[tonumber(id)]) end
-      if id == "none" then return end
-      patience = 6
     end
   end,
 }

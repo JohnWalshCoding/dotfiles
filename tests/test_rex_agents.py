@@ -116,6 +116,7 @@ class App:
         self.send({"type": "hello", "client": {"kind": "app", "platform": "macos", "name": "test", "version": "1.0.1"},
                    "api_revision": 31})
         self.count = 0
+        self.before_choice = {}  # what to do just before a choice is made
 
     def close(self):
         self.file.close()
@@ -146,15 +147,22 @@ class App:
         self.send({"type": "request", "id": f"t-{self.count}", "method": method, "payload": payload})
         return f"t-{self.count}"
 
-    def run_action(self, *choices):
+    def run_action(self, *choices, showing=None):
         """Presses the key. Each choice is part of a row's title, or None to close the list.
+        `showing` is the label of the server whose session the app shows, and that session's name.
+        Without it, the app shows a session on the server that runs the action.
 
         Returns the lists that were shown, the actions the app was asked to perform, and the calls the
         action made to other servers.
         """
         started, prompts, calls, choices = time.monotonic(), [], [], list(choices)
         servers = [{"name": label, "id": label} for label in self.servers]
-        wanted = self.request("client.action", {"action": "agents", "origin": "key", "servers": servers})
+        where = {}
+        if showing:
+            view = self.servers[showing[0]].view(showing[1])
+            where = {"server": showing[0], "session_id": view["session_id"],
+                     "block_id": view["windows"][0]["focused_block_id"]}
+        wanted = self.request("client.action", {"action": "agents", "origin": "key", "servers": servers, **where})
         while True:
             message = self.receive()
             payload = message.get("payload") or {}
@@ -166,6 +174,7 @@ class App:
                 prompt = payload["prompt"]
                 prompts.append(prompt | {"seconds": time.monotonic() - started})
                 choice = choices.pop(0)
+                self.before_choice.get(choice, lambda: None)()
                 result = {"cancelled": True} if choice is None else {
                     "ids": [next(i["id"] for i in prompt["items"] if choice in i["title"])]}
                 started = time.monotonic()
@@ -174,8 +183,11 @@ class App:
                 calls.append(payload)
                 server = self.servers[payload["server"]]
                 if server:
-                    self.request("client.reply", {"call_id": payload["call_id"],
-                                                  **server.call(payload["method"], payload["args"])})
+                    answer = server.call(payload["method"], payload.get("args") or {})
+                    if payload["method"] == "server.status":  # its socket is on another machine, so not a path here
+                        for listener in answer["result"]["listeners"]:
+                            listener["endpoint"] = "unix:///elsewhere/server.sock"
+                    self.request("client.reply", {"call_id": payload["call_id"], **answer})
 
 
 def lines(prompt):
@@ -207,10 +219,10 @@ class AgentsTest(unittest.TestCase):
         self.home.clear()
         self.studio.clear()
 
-    def open_list(self, servers, *choices):
+    def open_list(self, servers, *choices, showing=None):
         app = App(self.home, servers)
         try:
-            return app.run_action(*choices)
+            return app.run_action(*choices, showing=showing)
         finally:
             app.close()
 
@@ -227,7 +239,7 @@ class AgentsTest(unittest.TestCase):
             "invoices · shop | Finished · 0s | All tests pass",
             "search · shop | Working 40% · updated 0s ago | Running tests",
             "tidy · shop | Idle · 0s | fake"]
-    UNCONNECTED = [f"{n} isn't connected | Its agents aren't in this list. Choose this to try again."
+    UNCONNECTED = [f"{n} isn't connected | Its agents aren't in this list. Choose this to see why."
                    for n in ("attic", "cellar", "studio")]
 
     def test_none(self):
@@ -252,16 +264,41 @@ class AgentsTest(unittest.TestCase):
 
     def test_machine_that_does_not_answer(self):
         self.one_of_each()
-        prompts, _, _ = self.open_list({"attic": None, "studio": self.studio}, "attic", None)
-        for prompt in prompts:  # the second is from choosing to try again
+        prompts, _, _ = self.open_list({"attic": None, "studio": self.studio},
+                                       "attic", "Back", "attic", "Try again", "Back", None)
+        for prompt in (prompts[0], prompts[2], prompts[5]):
             self.assertEqual(lines(prompt), self.EACH + [
-                self.UNCONNECTED[1], "attic didn't answer | Its agents aren't in this list. Choose this to try again."])
+                self.UNCONNECTED[1], "attic didn't answer | Its agents aren't in this list. Choose this to see why."])
             self.assertIn("attic didn't answer", prompt["title"])
+        self.assertEqual([prompts[i]["title"] for i in (1, 3, 4)],
+                         ["attic didn't answer"] * 2 + ["attic still didn't answer"])
+        self.assertEqual([prompts[i]["items"][0]["subtitle"] for i in (1, 4)],
+                         ["No answer in 2 seconds", "No answer in 6 seconds"])
         self.assertLess(prompts[0]["seconds"], 3)
 
     def test_machine_that_fails(self):
-        prompts, _, _ = self.open_list({"cellar": None}, None)
-        self.assertRegex(lines(prompts[0])[-1], r"^cellar couldn't be read \| .* try again\. Error: .+")
+        prompts, _, _ = self.open_list({"cellar": None}, "cellar", None)
+        self.assertRegex(lines(prompts[0])[-1], r"^cellar couldn't be read \| ")
+        self.assertRegex(lines(prompts[1])[0], r"^Back to the list \| Error: .+")
+
+    def test_machine_that_is_not_connected(self):
+        prompts, _, _ = self.open_list({}, "studio", None)
+        self.assertEqual(lines(prompts[1])[0],
+                         "Back to the list | To connect it, run Connect Host… from the command palette")
+
+    def test_machine_that_answers_the_second_time(self):
+        self.home.agent("shop", "invoices", dict(state="done"))
+        servers = {"cellar": None}
+        app = App(self.home, servers)
+        self.addCleanup(app.close)
+        cellar = self.root / "cellar.sock"
+        self.addCleanup(cellar.unlink, missing_ok=True)
+        self.studio.agent("api", "cache", dict(state="done"))
+        # Appears between the first look and the second.
+        app.before_choice["Try again"] = lambda: cellar.symlink_to(self.studio.socket)
+        prompts, _, _ = app.run_action("cellar", "Try again", None)
+        self.assertIn("cache · api · on cellar | Finished · 0s | fake", lines(prompts[2]))
+        self.assertNotIn("cellar", prompts[2]["title"])
 
     def test_go_to_tab_here(self):
         self.one_of_each()
@@ -280,6 +317,54 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual(view["windows"][0]["focused_block_id"], block)
         self.assert_selects(result, view["session_id"], view["windows"][0]["window_id"])
         self.assertEqual([c["method"] for c in calls], ["session.focus_block"])
+
+    def split_away_from(self, server, project, block):
+        """Splits the agent's tab, so that another pane has the focus."""
+        server.rex("split", "-s", project, "-b", block, "--", "sleep", "600")
+        self.assertNotEqual(server.view(project)["windows"][0]["focused_block_id"], block)
+
+    def test_same_list_while_showing_another_machine(self):
+        self.one_of_each()
+        self.studio.agent("api", "cache", dict(state="done"))
+        servers = {"studio": self.studio}
+        here, _, _ = self.open_list(servers, None)
+        there, _, calls = self.open_list(servers, None, showing=("studio", "api"))
+        self.assertEqual(lines(there[0]), lines(here[0]))
+        self.assertEqual(there[0]["title"], here[0]["title"])
+        self.assertEqual(len([line for line in lines(there[0]) if "on studio" in line]), 1)
+        self.assertEqual(len(lines(there[0])), len(self.EACH) + 1 + 2)
+        self.assertEqual(calls, [])
+
+    def test_go_to_tab_here_while_showing_another_machine(self):
+        self.one_of_each()
+        self.studio.agent("api", "cache", dict(state="done"))
+        _, result, _ = self.open_list({"studio": self.studio}, "invoices", showing=("studio", "api"))
+        view = self.home.view("shop")
+        window = next(w["window_id"] for w in view["windows"] if w["label"] == "invoices")
+        self.assert_selects(result, view["session_id"], window)
+
+    def test_go_to_pane_here_while_showing_another_machine(self):
+        self.studio.agent("api", "cache", dict(state="done"))
+        block = self.home.agent("shop", "invoices", dict(state="done"))
+        self.split_away_from(self.home, "shop", block)
+        _, result, _ = self.open_list({"studio": self.studio}, "invoices", showing=("studio", "api"))
+        view = self.home.view("shop")
+        self.assertEqual(view["windows"][0]["focused_block_id"], block)
+        self.assert_selects(result, view["session_id"], view["windows"][0]["window_id"])
+
+    def test_go_to_pane_here(self):
+        block = self.home.agent("shop", "invoices", dict(state="done"))
+        self.split_away_from(self.home, "shop", block)
+        self.open_list({}, "invoices")
+        self.assertEqual(self.home.view("shop")["windows"][0]["focused_block_id"], block)
+
+    def test_go_to_other_tab_on_the_machine_being_shown(self):
+        self.studio.agent("api", "cache", dict(state="done"))
+        self.studio.agent("api", "docs", dict(state="done"))
+        _, result, _ = self.open_list({"studio": self.studio}, "docs", showing=("studio", "api"))
+        view = self.studio.view("api")
+        window = next(w["window_id"] for w in view["windows"] if w["label"] == "docs")
+        self.assert_selects(result, view["session_id"], window)
 
     def assert_selects(self, result, session, window):
         self.assertIn({"action": "session.select", "args": {"session_id": session, "window_id": window}},
