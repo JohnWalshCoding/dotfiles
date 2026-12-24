@@ -1,0 +1,9 @@
+# rexmux settings. Worktrees go in WORKTREE_DIR/PROJECT/BRANCH.
+worktree_dir = "~/Dev/worktrees"
+
+# Rex tabs don't read ~/.zshrc, so agents need full paths.
+[agents]
+cc-coord = "~/.local/bin/claude --agent coordinator"
+cc-impl = "~/.local/bin/claude --agent implementer"
+cx-coord = "~/.local/bin/codex-effort coordinator"
+cx-impl = "~/.local/bin/codex-effort implementer"

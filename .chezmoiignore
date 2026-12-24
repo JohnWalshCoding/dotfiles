@@ -4,6 +4,9 @@ LICENSE
 .zsh/claude.zsh
 .config/workmux
 .config/workmux/**
+.config/rexmux
+.config/rexmux/**
+.local/bin/rexmux
 {{- end }}
 {{- if not (stat (joinPath .chezmoi.homeDir ".local/bin/codex-effort")) }}
 .zsh/codex-workflow.zsh
@@ -11,6 +14,8 @@ LICENSE
 {{- if ne .chezmoi.os "darwin" }}
 .tmux/bin
 .tmux/bin/**
+.config/rex
+.config/rex/**
 {{- end }}
 {{- /* index, not .remote: machines initialised before this prompt existed have no such key */ -}}
 {{- if index . "remote" }}
@@ -19,8 +24,13 @@ LICENSE
 .zsh/claude.zsh
 .config/kitty
 .config/kitty/**
+.config/rex
+.config/rex/**
 .config/workmux
 .config/workmux/**
+.config/rexmux
+.config/rexmux/**
+.local/bin/rexmux
 .local/share/review-tour
 .local/share/review-tour/**
 .claude/skills/chezmoi

@@ -11,7 +11,7 @@ chezmoi diff
 chezmoi apply -v
 ```
 
-`chezmoi diff` shows what will change before anything is written; `apply` overwrites `~/.zshrc`, `~/.gitconfig` and `~/.tmux.conf`.
+`chezmoi diff` shows what will change before anything is written; `apply` overwrites `~/.zshrc`, `~/.gitconfig` and `~/.tmux.conf`, and adds a line to `~/.zprofile`.
 
 One-liner:
 
@@ -36,7 +36,7 @@ Answers are stored in `~/.config/chezmoi/chezmoi.toml` and never committed.
 | Prompt | Data key | Controls |
 |---|---|---|
 | work machine | `work` | Enables the optional `workRepoUrl` prompt |
-| shared or remote server | `remote` | Skips kitty, workmux, review-tour, the global gitignore and the Ubuntu install script |
+| shared or remote server | `remote` | Skips kitty, workmux, rexmux, the Rex keys, review-tour, the global gitignore and the Ubuntu install script |
 | git name | `name` | `user.name` |
 | git email | `email` | `user.email` |
 | gpg signing key id | `signingKey` | `user.signingkey` and `commit.gpgsign = true`; blank disables signing |
@@ -55,6 +55,26 @@ These are never managed by this repo and are picked up when present:
 ## Claude Code skill
 
 `~/.claude/skills/chezmoi` installs a `/chezmoi` skill for Claude Code that pulls and applies this repo with a review step, or pushes local changes after checking every OS/work/remote variant still renders. Boxes without a push credential save the change to `~/dotfiles-outbox/` as a patch instead, and the machine that publishes pulls it in with `/chezmoi pull from <box>`, which reviews and applies it before pushing. It is skipped on remote profiles.
+
+## Rex and rexmux
+
+On a Mac, `~/.config/rex/init.lua` gives [Rex](https://www.superlogical.com/rex/docs) a tmux-style `C-Space` prefix. After it changes, run `rex config reload`. Rex itself is installed separately.
+
+`rexmux` runs coding agents in git worktrees, each in its own Rex tab, next to workmux. It installs to `~/.local/bin/rexmux`, with settings in `~/.config/rexmux/config.toml`, and needs Python 3.11+. Like workmux, it is skipped on remote profiles and on machines without `~/.claude/agents/coordinator.md`.
+
+`topic` and `cxtopic` open a tab in the current Rex session when run inside Rex, and a tmux window otherwise, including in tmux running inside Rex.
+
+`rexmux` is an exact copy from its own repo, which isn't public. To refresh it, on a machine with a checkout in `~/projects/rexmux`:
+
+```sh
+src=$(chezmoi source-path)/dot_local/bin
+git -C ~/projects/rexmux show main:rexmux > "$src/executable_rexmux"
+git -C ~/projects/rexmux rev-parse main > "$src/.rexmux-commit"
+```
+
+Then review, commit and apply as usual. `cat "$(chezmoi source-path)/dot_local/bin/.rexmux-commit"` prints the commit the copy came from. chezmoi never installs that file. Edit rexmux in its own repo, not here.
+
+Rex tabs that run a command use a login shell that doesn't read `~/.zshrc`, so `~/.zprofile` puts `~/.local/bin` on `PATH` as well. chezmoi only adds that line at the end of `~/.zprofile` and keeps everything else in the file, so machine-specific lines can stay there.
 
 ## Optional dependencies
 

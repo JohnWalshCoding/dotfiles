@@ -9,10 +9,10 @@ The source repo is `$(chezmoi source-path)` (usually `~/.local/share/chezmoi`). 
 
 | Axis | Data key | Where it branches |
 |---|---|---|
-| OS | `.chezmoi.os` (`darwin` / `linux`) | `dot_gitconfig.tmpl` (osxkeychain), `dot_tmux.conf.tmpl`, `dot_tmux/theme.sh.tmpl`, `.chezmoiignore` (`.tmux/bin`), the Ubuntu `run_once` script |
+| OS | `.chezmoi.os` (`darwin` / `linux`) | `dot_gitconfig.tmpl` (osxkeychain), `dot_tmux.conf.tmpl`, `dot_tmux/theme.sh.tmpl`, `.chezmoiignore` (`.tmux/bin`, `.config/rex`), the Ubuntu `run_once` script |
 | Work machine | `work`, `workRepoUrl` | `.chezmoiexternal.toml` clones the private work layer into `~/.zsh/work` |
-| Shared/remote server | `remote` | `.chezmoiignore` skips kitty, workmux, review-tour, the global gitignore, claude.zsh and this skill |
-| Claude installed | `stat ~/.claude/agents/coordinator.md` | `.chezmoiignore` skips claude.zsh and workmux |
+| Shared/remote server | `remote` | `.chezmoiignore` skips kitty, Rex keys, workmux, rexmux, review-tour, the global gitignore, claude.zsh and this skill |
+| Claude installed | `stat ~/.claude/agents/coordinator.md` | `.chezmoiignore` skips claude.zsh, workmux and rexmux |
 
 Prompt answers live in `~/.config/chezmoi/chezmoi.toml` on each machine and are never committed.
 

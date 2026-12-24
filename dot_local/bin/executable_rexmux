@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""rexmux: run coding agents in git worktrees, each in its own Rex tab.
+
+One file, standard library only, Python 3.11+. See README.md.
+"""
+import argparse
+import contextlib
+import fcntl
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+EXIT_ERROR = 1
+# argparse uses 2 for a bad command line.
+EXIT_BLOCKED = 10
+EXIT_GONE = 11
+EXIT_AGENT_ERROR = 12
+EXIT_TIMEOUT = 124
+
+START_TIMEOUT = 30    # secs for the tab's login shell to reach the agent command
+EARLY_EXIT = 1.5      # secs an agent must survive for a launch to count
+SETTLE = 10           # secs an old or `idle` status must hold before `wait` believes it
+RESTORE_SETTLE = 8    # secs "gone" must hold when a restarting server may still resume the agent
+SERVER_GRACE = 60     # secs `wait` tolerates an unreachable server
+RECHECK = 15          # secs between safety checks in `wait`, in case an event was missed
+MAX_PROMPT = 120_000  # bytes; Linux limits one argument to 128 KiB
+
+SHELLS = {"sh", "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "nu", "oksh", "pdksh", "tcsh", "yash", "zsh"}
+
+# Ignored files that tools make again. `remove` deletes these without asking. Names that people also use for
+# their own things, such as vendor, out, tmp and logs, are left out; the config file can add them.
+DISPOSABLE = [
+    "node_modules", ".pnpm-store", ".venv", "venv", "__pycache__", "*.py[co]", "*.egg-info", ".eggs",
+    ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".ipynb_checkpoints",
+    "target", "build", "dist", "*.o", "*.class", "*.tsbuildinfo", "DerivedData", ".build", ".gradle",
+    ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".vite", ".cache", ".eslintcache",
+    ".coverage", "coverage", "htmlcov", ".nyc_output", ".terraform", ".direnv", ".DS_Store"]
+
+# Runs in the new tab. It records that the login shell got this far and that the agent exists,
+# then becomes the agent, so the tab's process is the agent itself.
+LAUNCHER = """started=$1 prompt=$2; shift 2
+command -v "$1" >/dev/null 2>&1 || { echo "agent command not found: $1" >&2; exit 127; }
+: >"$started"
+[ -z "$prompt" ] || set -- "$@" "$(cat "$prompt")"
+exec "$@"
+"""
+
+
+class Error(Exception):
+    """A failure to report to the user."""
+    code = EXIT_ERROR
+
+
+class Blocked(Error):
+    code = EXIT_BLOCKED
+
+
+class Gone(Error):
+    code = EXIT_GONE
+
+
+class NotFound(Error):
+    """Rex has no such block, window or session."""
+
+
+class ServerDown(Error):
+    """The Rex server could not be reached."""
+
+
+# ---------------------------------------------------------------- config
+
+def xdg(var, default):
+    return Path(os.environ.get(var) or Path.home() / default)
+
+
+def load_config():
+    path = xdg("XDG_CONFIG_HOME", ".config") / "rexmux" / "config.toml"
+    raw = {}
+    if path.exists():
+        try:
+            raw = tomllib.loads(path.read_text())
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            raise Error(f"{path}: {e}")
+    if unknown := set(raw) - {"worktree_dir", "default_agent", "agents", "rex", "disposable"}:
+        raise Error(f"{path}: unknown setting: {', '.join(sorted(unknown))}")
+    agents = raw.get("agents", {"claude": "claude"})
+    if not isinstance(agents, dict) or not all(isinstance(c, str) and c.strip() for c in agents.values()):
+        raise Error(f"{path}: [agents] must map names to commands")
+    for key in ("worktree_dir", "default_agent", "rex"):
+        if key in raw and not isinstance(raw[key], str):
+            raise Error(f"{path}: {key} must be a string")
+    disposable = raw.get("disposable", [])
+    if not isinstance(disposable, list) or not all(isinstance(d, str) and d for d in disposable):
+        raise Error(f"{path}: disposable must be a list of names")
+    default = raw.get("default_agent") or (next(iter(agents)) if len(agents) == 1 else None)
+    if default and default not in agents:
+        raise Error(f"{path}: default_agent {default!r} is not in [agents]")
+    worktree_dir = Path(raw.get("worktree_dir", "~/worktrees")).expanduser()
+    if not worktree_dir.is_absolute():
+        raise Error(f"{path}: worktree_dir must be an absolute path or start with ~")
+    return {"path": path, "agents": agents, "default_agent": default, "worktree_dir": worktree_dir,
+            "rex": raw.get("rex"), "disposable": DISPOSABLE + [d.rstrip("/") for d in disposable]}
+
+
+def agent_command(config, name):
+    """(name, argv) for a named agent. The command is split like a shell would, but no shell runs it."""
+    name = name or config["default_agent"]
+    known = ", ".join(sorted(config["agents"])) or "none"
+    if not name:
+        raise Error(f"pass -a AGENT, or set default_agent in {config['path']} (agents: {known})")
+    if name not in config["agents"]:
+        raise Error(f"unknown agent {name!r} (agents in {config['path']}: {known})")
+    try:
+        argv = shlex.split(config["agents"][name])
+    except ValueError as e:
+        raise Error(f"agent {name!r}: {e}")
+    argv = [os.path.expanduser(a) for a in argv]
+    if re.match(r"[A-Za-z_]\w*=", argv[0]):
+        argv.insert(0, "env")
+    return name, argv
+
+
+# ---------------------------------------------------------------- rex
+
+class Rex:
+    def __init__(self, config):
+        self.bin = self.find(config["rex"])
+        # With REX_BLOCK set, rex looks for blocks only in the caller's session, even given a full ID.
+        self.env = {k: v for k, v in os.environ.items() if k != "REX_BLOCK"}
+
+    @staticmethod
+    def find(configured):
+        if explicit := os.environ.get("REXMUX_REX") or configured:
+            path = os.path.expanduser(explicit)
+            if not os.access(path, os.X_OK):
+                raise Error(f"rex is not executable at {path}")
+            return path
+        found = []
+        if os.environ.get("REX_BIN_DIR"):
+            found.append(os.path.join(os.environ["REX_BIN_DIR"], "rex"))
+        found.append(shutil.which("rex"))
+        # The Mac app only puts rex on PATH inside its own terminals.
+        versions = Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions"
+        inside = "Rex Server.app/Contents/MacOS/rex"
+        found.append(str(versions / "Current" / inside))
+        numbered = [p for p in glob.glob(str(versions / "*")) if os.path.basename(p).isdigit()]
+        found += [os.path.join(p, inside) for p in sorted(numbered, key=lambda p: -int(os.path.basename(p)))]
+        found.append(str(Path.home() / ".local/bin/rex"))
+        for path in found:
+            if path and os.access(path, os.X_OK):
+                return path
+        raise Error("can't find the rex command; install Rex, or set `rex` in the config file")
+
+    def argv(self, *args, autostart=False):
+        # Only commands that open tabs may start a server. Looking must not have side effects.
+        return [self.bin, *([] if autostart else ["--autostart=false"]), *args]
+
+    def run(self, *args, autostart=False, stdin=None):
+        try:
+            p = subprocess.run(self.argv(*args, autostart=autostart), capture_output=True, text=True,
+                               errors="replace", timeout=40, env=self.env, **({"input": stdin} if stdin is not None
+                                                               else {"stdin": subprocess.DEVNULL}))
+        except subprocess.TimeoutExpired:
+            raise ServerDown(f"rex {args[0]} did not answer")
+        if p.returncode:
+            text = (p.stderr or p.stdout).strip()
+            message = text.splitlines()[0].removeprefix("Error: ") if text else f"exit status {p.returncode}"
+            kind = {3: NotFound, 4: ServerDown}.get(p.returncode, Error)
+            raise kind(f"rex {' '.join(args[:2])}: {message}")
+        return p.stdout
+
+    def json(self, *args, **kw):
+        out = self.run(*args, **kw)
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise Error(f"rex {' '.join(args[:2])}: expected JSON, got {out[:200]!r}")
+
+    def call(self, block, method):
+        return self.json("block", "call", "-b", block, method)
+
+    def instance(self):
+        return self.json("whoami", "--json").get("instance_id")
+
+    def paste(self, session, block, text):
+        event = {"block_id": block, "event": {"type": "paste", "payload": {"text": text}}}
+        self.run("api", "call", "-s", session, "block.event", "-", stdin=json.dumps(event))
+
+
+def parse_time(text):
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def is_shell(proc):
+    return proc.get("name", "").lstrip("-") in SHELLS
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def reduce_records(records):
+    """One record to stand for the tab: a prompt anywhere wins, then unfinished work, then the main record."""
+    for state in ("blocked", "working"):
+        if hits := [r for r in records if r.get("state") == state]:
+            return min(hits, key=lambda r: len(r.get("id", "")))
+    return min(records, key=lambda r: len(r.get("id", "")), default=None)
+
+
+def probe(rex, rec):
+    """What the worktree's tab is doing now.
+
+    state: a Program Status state; `unknown` if the agent reports none; `exited` if the tab is open but
+    the agent is not running; `closed` if there is no tab.
+    """
+    tab = {"state": "closed", "kind": None, "msg": None, "app": None, "updated": None, "restored": False}
+    block = rec.get("block_id")
+    if not block:
+        return tab
+    try:
+        info = rex.json("block", "inspect", block, "--json")
+        tab |= {"session_id": info["session_id"], "window_id": info["block"].get("window_id")}
+        process = rex.call(block, "process")
+        records = rex.call(block, "program_status").get("records") or []
+    except NotFound:
+        return tab
+    foreground = process.get("foreground") or process.get("child")
+    if process.get("last_exit") or not foreground:
+        return tab | {"state": "exited"}
+    if rec.get("instance") != rex.instance():
+        # The server restarted. It kept the tab, but runs a shell in it, and may have resumed the agent there.
+        tab["restored"] = True
+        if is_shell(foreground) and not any(is_shell(a) for a in process.get("ancestors") or []):
+            return tab | {"state": "exited"}
+        # `done` outlives the program that reported it, so it may not describe what runs there now.
+        records = [r for r in records if not (r.get("owner") or {}).get("pid") or pid_alive(r["owner"]["pid"])]
+    record = reduce_records(records)
+    if not record:
+        return tab | {"state": "unknown"}
+    return tab | {"state": record["state"], "kind": record.get("kind"), "msg": record.get("msg"),
+                  "app": record.get("effective_app") or record.get("app"),
+                  "updated": parse_time(record.get("updated_at"))}
+
+
+def describe(tab):
+    text = tab["state"]
+    if tab["kind"]:
+        text += f" on a {tab['kind']} prompt" if tab["state"] == "blocked" else f" ({tab['kind']})"
+    return f"{text}: {tab['msg']}" if tab["msg"] else text
+
+
+# ---------------------------------------------------------------- git
+
+def git(cwd, *args, check=True):
+    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors="replace",
+                       stdin=subprocess.DEVNULL)
+    if check and p.returncode:
+        raise Error(f"git {args[0]}: {(p.stderr or p.stdout).strip() or f'exit status {p.returncode}'}")
+    return p.stdout.strip() if check else p
+
+
+def main_checkout(cwd="."):
+    """The repository's main checkout, from anywhere in it or its worktrees; None outside a repository."""
+    p = git(cwd, "worktree", "list", "--porcelain", "-z", check=False)
+    return p.stdout.split("\0")[0].removeprefix("worktree ") if p.returncode == 0 else None
+
+
+def worktrees(repo):
+    """[(path, branch or None)] of the repository's linked worktrees."""
+    found = []
+    for entry in git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")[1:]:
+        fields = dict(line.partition(" ")[::2] for line in entry.strip("\0").split("\0") if line)
+        if "worktree" in fields:
+            found.append((fields["worktree"], fields.get("branch", "").removeprefix("refs/heads/") or None))
+    return found
+
+
+def commit_of(repo, ref):
+    p = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}", check=False)
+    return p.stdout.strip() or None
+
+
+def changes(path):
+    return git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+
+
+def ignored(path, disposable):
+    """Ignored files and directories, apart from those with a disposable name anywhere in their path."""
+    status = git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching")
+    paths = [entry[3:] for entry in status.split("\0") if entry.startswith("!! ")]
+    return [p for p in paths if not any(fnmatch.fnmatchcase(part, pattern)
+                                        for part in p.strip("/").split("/") for pattern in disposable)]
+
+
+def delete_branch(repo, branch, expected):
+    """Delete the branch only if it still points at the commit we looked at."""
+    git(repo, "update-ref", "-d", f"refs/heads/{branch}", expected)
+
+
+# ---------------------------------------------------------------- records
+
+class Store:
+    """One JSON file per worktree, keyed by its path, so equal branch or repository names can't collide."""
+
+    def __init__(self):
+        self.root = xdg("XDG_STATE_HOME", ".local/state") / "rexmux"
+        for name in ("worktrees", "prompts", "locks", "started", "sessions"):
+            (self.root / name).mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    @staticmethod
+    def key(path):
+        return hashlib.sha256(str(path).encode()).hexdigest()[:16]
+
+    def file(self, kind, rec):
+        return self.root / kind / (self.key(rec["path"]) + {"worktrees": ".json", "prompts": ".md"}.get(kind, ""))
+
+    def save(self, rec):
+        target = self.file("worktrees", rec)
+        tmp = target.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(rec, indent=2) + "\n")
+        os.replace(tmp, target)
+
+    def load(self):
+        records = []
+        for path in sorted((self.root / "worktrees").glob("*.json")):
+            try:
+                records.append(json.loads(path.read_text()))
+            except FileNotFoundError:
+                pass  # removed meanwhile
+            except ValueError as e:
+                raise Error(f"{path}: {e}")
+        return sorted(records, key=lambda r: (r["project"], r["handle"], r["path"]))
+
+    def session_mark(self, session):
+        """A file that exists if rexmux created the session."""
+        return self.root / "sessions" / session.replace(":", "-")
+
+    def delete(self, rec):
+        for kind in ("worktrees", "prompts", "started"):
+            self.file(kind, rec).unlink(missing_ok=True)
+
+    @contextlib.contextmanager
+    def lock(self, name):
+        with open(self.root / "locks" / name, "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    @contextlib.contextmanager
+    def locked(self, rec):
+        """Hold the worktree's lock, and yield its record as it is now."""
+        with self.lock(self.key(rec["path"])):
+            try:
+                current = json.loads(self.file("worktrees", rec).read_text())
+            except FileNotFoundError:
+                raise Error(f"{name_of(rec)} was removed meanwhile")
+            yield current
+
+
+def name_of(rec):
+    return f"{rec['project']}:{rec['handle']}"
+
+
+def find(store, target):
+    """The record for HANDLE, BRANCH, PROJECT:HANDLE or a path."""
+    records = store.load()
+    if target.startswith(("/", "~", ".")):
+        path = os.path.realpath(os.path.expanduser(target))
+        hits = [r for r in records if r["path"] == path]
+    else:
+        project, _, name = target.rpartition(":")
+        hits = [r for r in records if name in (r["handle"], r["branch"]) and project in ("", r["project"])]
+        if len(hits) > 1 and not project:
+            here = main_checkout()
+            hits = [r for r in hits if r["project_path"] == here] or hits
+    if not hits:
+        raise Error(f"no worktree named {target!r} (see `rexmux list --all`)")
+    if len(hits) > 1:
+        raise Error(f"{target!r} matches several worktrees; use one of:\n" +
+                    "\n".join(f"  {name_of(r)}  {r['path']}" for r in hits))
+    return hits[0]
+
+
+# ---------------------------------------------------------------- tabs
+
+def project_session(rex, store, project):
+    """The session named after the project, or None. If several are, prefer one that rexmux created."""
+    sessions = [x["session_id"] for x in rex.json("ls", "--json", autostart=True).get("sessions") or []
+                if x.get("label") == project]
+    return min(sessions, key=lambda x: not store.session_mark(x).exists(), default=None)
+
+
+def drop_empty_session(rex, store, session):
+    """Remove the session if rexmux created it and nothing is left in it."""
+    mark = store.session_mark(session)
+    with store.lock("session"):  # so that no parallel launch is about to use it
+        if not mark.exists():
+            return
+        with contextlib.suppress(NotFound):
+            if rex.json("block", "ls", "-s", session, "--json").get("blocks"):
+                return
+            rex.run("kill", session)
+        mark.unlink()
+
+
+def window_ids(rex, session, label):
+    try:
+        view = rex.json("session", "inspect", session, "--json")
+    except NotFound:
+        return set()
+    return {w["window_id"] for w in view.get("windows") or [] if w.get("label") == label}
+
+
+def launch(rex, store, rec, argv, prompt, focus):
+    """Open a tab running the agent and store its IDs in rec. On failure no tab is left."""
+    started = store.file("started", rec)
+    started.unlink(missing_ok=True)
+    prompt_file = store.file("prompts", rec)
+    prompt_file.unlink(missing_ok=True)
+    if prompt is not None:
+        # A leading dash (such as Markdown front matter) would read as an option.
+        prompt_file.write_text("\n" + prompt if prompt.startswith("-") else prompt)
+    command = ["--", "sh", "-c", LAUNCHER, "rexmux", str(started), str(prompt_file) if prompt is not None else "",
+               *argv]
+    label = rec["handle"]
+    session, created_session, before, block = None, False, set(), None
+    rec |= {"block_id": None, "window_id": None, "session_id": None}
+    try:
+        with store.lock("session"):  # so that parallel launches share one new session
+            session = project_session(rex, store, rec["project"])
+            rec |= {"instance": rex.instance(), "last_input": time.time()}
+            if session:
+                before = window_ids(rex, session, label)
+                made = rex.json("window", "new", "-s", session, label, "-c", rec["path"], "--json",
+                                f"--focus={'true' if focus else 'false'}", *command)
+            else:
+                created_session = True
+                made = rex.json("new", rec["project"], "--window", label, "-c", rec["path"], "--json", *command)
+                session, made = made["session_id"], made["initial_windows"][0]
+                store.session_mark(session).touch()
+        block = made["block_ids"][0]
+        rec |= {"block_id": block, "window_id": made["window_id"], "session_id": session}
+        await_start(rex, rec, started)
+        store.save(rec)
+    except BaseException:
+        ignore_signals()
+        with contextlib.suppress(Error):
+            if block:
+                close_tab(rex, store, rec)
+            elif session := session or project_session(rex, store, rec["project"]):
+                # The request may have worked even if its answer never came, so look for the tab by label.
+                for window in window_ids(rex, session, label) - before:
+                    rex.run("window", "close", "-s", session, window)
+                if created_session:
+                    store.session_mark(session).touch()
+                    drop_empty_session(rex, store, session)
+        rec |= {"block_id": None, "window_id": None, "session_id": None}
+        raise
+    finally:
+        started.unlink(missing_ok=True)
+
+
+def await_start(rex, rec, started):
+    """Return once the agent has started and stayed up; raise if it did not."""
+    deadline, seen = time.time() + START_TIMEOUT, None
+    while True:
+        tab = probe(rex, rec)
+        if tab["state"] in ("exited", "closed"):
+            output = ""
+            with contextlib.suppress(Error):
+                output = rex.run("capture", "-b", rec["block_id"], "--trim").strip()
+            raise Error("the agent exited right after it started" + (f":\n{output[-2000:]}" if output else ""))
+        if seen is None and started.exists():
+            seen = time.time()
+        if seen and (tab["state"] != "unknown" or time.time() - seen > EARLY_EXIT):
+            return
+        if seen is None and time.time() > deadline:
+            raise Error(f"the tab's shell did not start the agent within {START_TIMEOUT} seconds")
+        time.sleep(0.1)
+
+
+def close_tab(rex, store, rec):
+    """Close the worktree's tab, and its session if that leaves nothing in it. False if there was no tab."""
+    tab = probe(rex, rec)
+    if tab["state"] != "closed":
+        with contextlib.suppress(NotFound):
+            if tab["window_id"] and tab["window_id"] == rec["window_id"]:
+                rex.run("window", "close", "-s", tab["session_id"], tab["window_id"])
+            else:  # the agent's pane was moved into another tab, which isn't ours to close
+                rex.run("block", "close", rec["block_id"])
+    # The session it was opened in can be empty too, if the agent quit or its tab was moved.
+    for session in {tab.get("session_id"), rec.get("session_id")} - {None}:
+        drop_empty_session(rex, store, session)
+    return tab["state"] != "closed"
+
+
+# ---------------------------------------------------------------- commands
+
+def read_prompt(path):
+    if not path:
+        return None
+    try:
+        text = sys.stdin.read() if path == "-" else Path(path).expanduser().read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Error(f"can't read the prompt file: {e}")
+    if not text.strip():
+        raise Error(f"the prompt file {path} is empty")
+    if "\0" in text:
+        raise Error(f"the prompt file {path} is not text")
+    if len(text.encode()) > MAX_PROMPT:
+        raise Error(f"the prompt is over {MAX_PROMPT} bytes; put it in a file and tell the agent to read that")
+    return text
+
+
+def project_name(repo):
+    return os.path.basename(repo).removesuffix(".git") or "repo"
+
+
+def project_for(store, repo):
+    """The repository's name, made unique if another repository already uses it."""
+    projects = {r["project_path"]: r["project"] for r in store.load()}
+    name = project_name(repo)
+    if repo in projects:
+        return projects[repo]
+    return f"{name}-{hashlib.sha256(repo.encode()).hexdigest()[:6]}" if name in projects.values() else name
+
+
+def cmd_add(config, rex, store, args):
+    repo = main_checkout()
+    if not repo:
+        raise Error("not in a git repository")
+    agent, argv = agent_command(config, args.agent)
+    prompt = read_prompt(args.prompt_file)
+    branch = args.branch
+    if git(repo, "check-ref-format", "--branch", branch, check=False).returncode or branch.startswith("-"):
+        raise Error(f"{branch!r} is not a valid branch name")
+    handle = re.sub(r"[^A-Za-z0-9._-]+", "-", branch).strip("-.")
+    if not handle:
+        raise Error(f"can't make a directory name from {branch!r}")
+    base = args.base or git(".", "branch", "--show-current") or commit_of(".", "HEAD")
+    if not base or not (start := commit_of(".", base)):
+        raise Error(f"base {base!r} is not a commit" if base else "this repository has no commits yet")
+    # Keep the name of a branch or tag, so that `remove` compares with where it is by then. Anything else,
+    # such as HEAD~1, only means something now.
+    ref = git(".", "rev-parse", "--symbolic-full-name", "--end-of-options", base, check=False).stdout.strip()
+    named = re.fullmatch(r"(?:--end-of-options\n)?refs/(?:heads|remotes|tags)/(.+)", ref)
+    base = named[1] if named else start
+    if base == branch:
+        raise Error(f"{branch!r} is its own base; pass --base")
+
+    def snapshot(path):
+        return git(path, "rev-parse", "HEAD"), changes(path), ignored(path, config["disposable"])
+
+    # Undo steps, newest last. Each is added only once we know that we made the thing it removes.
+    undo = []
+    try:
+        project = project_for(store, repo)
+        path = Path(os.path.realpath(config["worktree_dir"])) / project / handle
+        for parent in (path.parent.parent, path.parent):
+            if not parent.exists():
+                parent.mkdir(parents=True, exist_ok=True)
+                undo.append(lambda p=parent: p.rmdir())
+        try:
+            path.mkdir()
+        except FileExistsError:
+            raise Error(f"{path} already exists; to start an agent there, use `rexmux open {handle}`")
+        undo.append(lambda: path.exists() and path.rmdir())
+        created = not commit_of(repo, f"refs/heads/{branch}")
+        if created:
+            git(repo, "branch", "--no-track", "--", branch, start)  # fails if someone else just made it
+            undo.append(lambda: delete_branch(repo, branch, start))
+        rec = {"path": str(path), "project": project, "project_path": repo, "branch": branch, "handle": handle,
+               "base": base, "created_branch": created, "agent": agent, "command": argv,
+               "block_id": None, "window_id": None, "session_id": None, "instance": None, "last_input": None}
+        undo.append(lambda: store.delete(rec))
+        clean = None
+        undo.append(lambda: undo_worktree(repo, path, clean, snapshot))
+        git(repo, "worktree", "add", "--", str(path), branch)
+        clean = snapshot(path)
+        store.save(rec)
+        launch(rex, store, rec, argv, prompt, focus=not args.background)
+    except BaseException:
+        ignore_signals()
+        while undo:
+            try:
+                undo.pop()()
+            except (Error, OSError) as e:
+                print(f"rexmux: while undoing: {e}", file=sys.stderr)
+                if isinstance(e, Kept):
+                    break  # its branch, record and directories stay too
+        raise
+    print(f"{name_of(rec)}  {path}")
+
+
+class Kept(Error):
+    pass
+
+
+def undo_worktree(repo, path, clean, snapshot):
+    """Remove the worktree a failed add made, unless the agent already changed something in it."""
+    if clean and path.exists() and snapshot(path) != clean:
+        raise Kept(f"kept {path}, because the agent changed files there")
+    if any(os.path.realpath(p) == str(path) for p, _ in worktrees(repo)):
+        git(repo, "worktree", "remove", "--force", "--force", str(path))
+    elif path.exists():
+        shutil.rmtree(path)  # git gave up before registering it
+
+
+def adopt(store, target):
+    """A record for a worktree of this repository that rexmux did not make."""
+    repo = main_checkout()
+    for path, branch in worktrees(repo) if repo else []:
+        path = os.path.realpath(path)
+        if branch and target in (branch, os.path.basename(path), path):
+            return {"path": path, "project": project_for(store, repo), "project_path": repo, "branch": branch,
+                    "handle": os.path.basename(path), "base": None, "created_branch": False, "agent": None,
+                    "command": None, "block_id": None, "window_id": None, "session_id": None, "instance": None,
+                    "last_input": None}
+    return None
+
+
+def cmd_open(config, rex, store, args):
+    try:
+        rec = find(store, args.name)
+    except Error:
+        if not (rec := adopt(store, args.name)):
+            raise
+        store.save(rec)
+    if not os.path.isdir(rec["path"]):
+        raise Error(f"{rec['path']} no longer exists; `rexmux remove {name_of(rec)}` clears it up")
+    prompt = read_prompt(args.prompt_file)
+    with store.locked(rec) as rec:
+        try:
+            tab = probe(rex, rec)
+        except ServerDown:
+            tab = {"state": "closed"}  # launch starts a server, or says why it can't
+            rex.run("ls", autostart=True)
+            tab = probe(rex, rec)      # which may have restored the tab
+        if tab["state"] not in ("closed", "exited"):
+            if prompt or args.agent:
+                raise Error(f"{name_of(rec)} already has a running agent; use `rexmux send`, or close it first")
+            if not args.background:
+                rex.run("focus", "-s", tab["session_id"], rec["block_id"])
+            print(f"{name_of(rec)} is already open ({describe(tab)})")
+            return
+        agent, argv = agent_command(config, args.agent or rec["agent"])
+        old = dict(rec)
+        rec |= {"agent": agent, "command": argv}
+        launch(rex, store, rec, argv, prompt, focus=not args.background)
+        if tab["state"] == "exited":
+            close_tab(rex, store, old)
+    print(f"{name_of(rec)}  {rec['path']}")
+
+
+def in_scope(store, everything):
+    records = store.load()
+    here = None if everything else main_checkout()
+    return [r for r in records if r["project_path"] == here] if here else records
+
+
+def ago(seconds):
+    if seconds is None:
+        return "-"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return f"{int(seconds)}s"
+
+
+def table(rows):
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
+    for row in rows:
+        print("  ".join([cell.ljust(w) for cell, w in zip(row, widths)] + [row[-1]]).rstrip())
+
+
+def cmd_list(config, rex, store, args):
+    out = []
+    for rec in in_scope(store, args.all):
+        try:
+            state = probe(rex, rec)["state"]
+        except ServerDown:
+            state = "no server"
+        out.append({k: rec[k] for k in ("project", "handle", "branch", "base", "agent", "path", "project_path")} |
+                   {"tab": state if os.path.isdir(rec["path"]) else "missing directory"})
+    if args.json:
+        print(json.dumps({"worktrees": out}, indent=2))
+    elif out:
+        table([("WORKTREE", "BRANCH", "BASE", "TAB", "PATH")] +
+              [(f"{w['project']}:{w['handle']}", w["branch"], w["base"] or "-", w["tab"], w["path"]) for w in out])
+
+
+def cmd_status(config, rex, store, args):
+    """Field names follow `workmux status --json`, so its readers can switch over."""
+    agents, now, sessions = [], time.time(), {}
+    for rec in in_scope(store, args.all):
+        tab = probe(rex, rec)
+        if tab["state"] == "closed":
+            continue
+        session = tab["session_id"]
+        try:
+            if session not in sessions:
+                sessions[session] = rex.json("session", "inspect", session, "--json")
+            title = rex.call(rec["block_id"], "title").get("title")
+        except NotFound:
+            continue  # closed while we were looking
+        window = next((w for w in sessions[session].get("windows") or [] if w["window_id"] == tab["window_id"]), {})
+        agents.append({
+            "worktree": rec["handle"], "branch": rec["branch"], "project": rec["project"],
+            "project_path": rec["project_path"],
+            "status": {"blocked": "waiting", "unknown": None}.get(tab["state"], tab["state"]),
+            "elapsed_secs": max(0, int(now - tab["updated"])) if tab["updated"] else None,
+            "title": title, "pane_id": rec["block_id"], "workdir": rec["path"],
+            "agent_kind": tab["app"] or rec["agent"], "session": sessions[session].get("label"),
+            "window_name": window.get("label"), "updated_ts": int(tab["updated"]) if tab["updated"] else None,
+            "blocked_kind": tab["kind"], "message": tab["msg"]})
+    if args.json:
+        print(json.dumps({"context": {"backend": "rex"}, "agents": agents}, indent=2))
+    elif agents:
+        table([("AGENT", "STATUS", "FOR", "MESSAGE")] +
+              [(f"{a['project']}:{a['worktree']}", a["status"] or "unknown", ago(a["elapsed_secs"]),
+                a["message"] or a["title"] or "") for a in agents])
+
+
+class Events:
+    """`rex events`, used only as a signal to look again at one block."""
+
+    def __init__(self, rex, block):
+        self.needle = block.encode()
+        self.proc = subprocess.Popen(rex.argv("events", "--all", "--json"), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=rex.env)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
+        self.rest = b""
+
+    def wait(self, seconds):
+        """Return after an event about the block, or after the given time. False if the stream ended."""
+        deadline = time.time() + seconds
+        while (left := deadline - time.time()) > 0:
+            if not self.selector.select(left):
+                break
+            data = os.read(self.proc.stdout.fileno(), 65536)
+            if not data:
+                return False
+            *lines, self.rest = (self.rest + data).split(b"\n")
+            if any(self.needle in line for line in lines):
+                break
+        return True
+
+    def close(self):
+        self.selector.close()
+        self.proc.terminate()
+        self.proc.wait()
+        self.proc.stdout.close()
+
+
+def verdict(rec, tab, now, gone_since, disturbed):
+    """(exit code, None) if the wait is over, else (None, seconds until time alone could end it)."""
+    if tab["state"] in ("closed", "exited"):
+        # A restarted server shows a bare shell for a moment before it resumes the agent.
+        left = gone_since + RESTORE_SETTLE - now if tab["restored"] or disturbed else 0
+        return (EXIT_GONE, None) if left <= 0 else (None, left)
+    if tab["state"] == "blocked":
+        return EXIT_BLOCKED, None
+    code = {"done": 0, "idle": 0, "error": EXIT_AGENT_ERROR}.get(tab["state"])
+    if code is None:
+        return None, RECHECK
+    # A status from before the latest message describes the turn before it. An agent is also briefly idle
+    # as it starts. Believe either only once it has held for a while.
+    updated, last_input = tab["updated"] or 0, rec["last_input"] or 0
+    if tab["state"] != "idle" and updated > last_input:
+        return code, None
+    left = max(updated, last_input) + SETTLE - now
+    return (code, None) if left <= 0 else (None, left)
+
+
+def cmd_wait(config, rex, store, args):
+    rec = find(store, args.name)
+    deadline = time.time() + args.timeout if args.timeout is not None else float("inf")
+    events, gone_since, down_since, disturbed, hinted = None, None, None, False, False
+    first = True
+    try:
+        while True:
+            now = time.time()
+            tab = None
+            try:
+                if events is None and rec["block_id"]:
+                    events = Events(rex, rec["block_id"])  # before the first look, so no change is missed
+                tab = probe(rex, rec)
+                down_since = None
+            except ServerDown as e:
+                down_since, disturbed = down_since or now, True
+                if now - down_since > SERVER_GRACE:
+                    raise
+                pause = 1
+            if tab:
+                gone_since = (gone_since or now) if tab["state"] in ("closed", "exited") else None
+                code, pause = verdict(rec, tab, now, gone_since, disturbed)
+                if code is not None:
+                    print(f"{name_of(rec)} {'gone' if code == EXIT_GONE else describe(tab)}")
+                    return code
+                if tab["state"] == "unknown" and not hinted and now - (rec["last_input"] or 0) > SETTLE:
+                    hinted = True
+                    print(f"rexmux: {name_of(rec)} reports no status, so only its exit can be seen", file=sys.stderr)
+            if now >= deadline:
+                print(f"{name_of(rec)} timed out ({describe(tab) if tab else 'no server'})")
+                return EXIT_TIMEOUT
+            # Look again soon after subscribing, in case something changed before the stream was ready.
+            pause = max(0.05, min(pause, 1 if first else RECHECK, deadline - now))
+            first = False
+            if events is None:
+                time.sleep(pause)
+            elif not events.wait(pause):
+                events.close()
+                events, first, disturbed = None, True, True
+                time.sleep(0.5)
+            # `send` may have run meanwhile.
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                rec = json.loads(store.file("worktrees", rec).read_text()) | {"block_id": rec["block_id"]}
+    finally:
+        if events:
+            events.close()
+
+
+def cmd_capture(config, rex, store, args):
+    rec = find(store, args.name)
+    if not rec["block_id"]:
+        raise Gone(f"{name_of(rec)} has no open tab")
+    try:
+        text = rex.run("capture", "-b", rec["block_id"], "--trim")
+    except NotFound:
+        raise Gone(f"{name_of(rec)} has no open tab")
+    print("\n".join(text.rstrip().splitlines()[-args.lines:]))
+
+
+def check_sendable(rec, tab, force, typed=False):
+    name, note = name_of(rec), " The text was typed but not submitted." if typed else ""
+    if tab["state"] in ("closed", "exited"):
+        raise Gone(f"{name} has no running agent ({tab['state']}); see `rexmux open`.{note}")
+    if tab["state"] == "blocked":
+        raise Blocked(f"not sent: {name} is {describe(tab)}\n"
+                      f"Enter would pick whatever option is highlighted. Answer it in the tab.{note}")
+    if tab["state"] == "unknown" and not force:
+        raise Error(f"not sent: {name} reports no status, so it may be at a prompt. "
+                    f"Check `rexmux capture`, then use --force.{note}")
+
+
+def cmd_send(config, rex, store, args):
+    text = sys.stdin.read() if args.text is None else args.text
+    # Control characters could end the paste early and act as keys.
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text.replace("\r\n", "\n")).rstrip()
+    if not text:
+        raise Error("nothing to send")
+    with store.locked(find(store, args.name)) as rec:
+        tab = probe(rex, rec)
+        check_sendable(rec, tab, args.force)
+        rex.paste(tab["session_id"], rec["block_id"], text)
+        time.sleep(0.3)  # let the agent take the paste in, so that Enter submits it
+        tab = probe(rex, rec)
+        check_sendable(rec, tab, args.force, typed=True)
+        rec["last_input"] = time.time()
+        store.save(rec)
+        rex.run("send-key", "-b", rec["block_id"], "enter")
+        if tab["state"] in ("done", "idle", "error"):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                after = probe(rex, rec)
+                if after["state"] != tab["state"] or (after["updated"] or 0) > rec["last_input"]:
+                    break
+                time.sleep(0.1)
+            else:
+                print(f"rexmux: sent, but {name_of(rec)} has not reacted yet; check `rexmux capture`",
+                      file=sys.stderr)
+    print(f"sent to {name_of(rec)}")
+
+
+def cmd_close(config, rex, store, args):
+    with store.locked(find(store, args.name)) as rec:
+        closed = close_tab(rex, store, rec)
+        store.save(rec | {"block_id": None, "window_id": None, "session_id": None})
+    print(f"{'closed' if closed else 'no open tab for'} {name_of(rec)}; the worktree and branch are kept")
+
+
+def some(lines):
+    more = [f"and {len(lines) - 10} more"] if len(lines) > 10 else []
+    return "".join(f"\n    {line}" for line in lines[:10] + more)
+
+
+def why_keep(config, rec):
+    """Reasons that removing the worktree would lose work."""
+    repo, path, reasons = rec["project_path"], rec["path"], []
+    tips = {commit_of(repo, f"refs/heads/{rec['branch']}")}
+    if os.path.isdir(path):
+        if dirty := changes(path):
+            reasons.append("uncommitted changes:" + some(dirty.splitlines()))
+        if files := ignored(path, config["disposable"]):
+            reasons.append(f"files that git ignores (to allow a name, add it to `disposable` in {config['path']}):" +
+                           some(files))
+        tips.add(commit_of(path, "HEAD"))
+    tips.discard(None)
+    if not tips:
+        return reasons
+    if not rec["base"] or not (base := commit_of(repo, rec["base"])):
+        reasons.append(f"can't tell what is merged: base branch {rec['base']!r} not found" if rec["base"]
+                       else "can't tell what is merged: rexmux didn't create this worktree, so it has no base")
+    elif count := int(git(repo, "rev-list", "--count", *tips, f"^{base}")):
+        reasons.append(f"{count} commit{'s' * (count > 1)} not in {rec['base']}")
+    return reasons
+
+
+def cmd_remove(config, rex, store, args):
+    def check(note=""):
+        if not args.force and (reasons := why_keep(config, rec)):
+            raise Error(f"not removed: {name_of(rec)} has work that would be lost{note}\n" +
+                        "\n".join(f"  {r}" for r in reasons) + "\nUse --force to remove it anyway.")
+
+    with store.locked(find(store, args.name)) as rec:
+        repo, path, branch = rec["project_path"], rec["path"], rec["branch"]
+        if not os.path.isdir(repo):
+            raise Error(f"the repository {repo} no longer exists")
+        check()
+        try:
+            close_tab(rex, store, rec)
+        except ServerDown as e:
+            if rec["block_id"] and not args.force:
+                raise Error(f"not removed: can't check for an open tab ({e}). Use --force to remove it anyway.")
+        rec |= {"block_id": None, "window_id": None, "session_id": None}
+        store.save(rec)
+        check(" (its tab is now closed)")  # the agent may have written something until the tab closed
+        tip = commit_of(repo, f"refs/heads/{branch}")
+        if any(os.path.realpath(p) == path for p, _ in worktrees(repo)):
+            git(repo, "worktree", "remove", *(["--force"] if args.force else []), path)
+        kept = ""
+        if tip and rec["created_branch"]:
+            if any(b == branch for _, b in worktrees(repo)) or git(repo, "branch", "--show-current") == branch:
+                kept = f"; kept branch {branch}, which is checked out elsewhere"
+            else:
+                delete_branch(repo, branch, tip)
+                git(repo, "config", "--remove-section", f"branch.{branch}", check=False)  # its upstream, if set
+                kept = f"; deleted branch {branch} (was {tip[:12]})"
+        elif tip:
+            kept = f"; kept branch {branch}, which rexmux did not create"
+        store.delete(rec)
+        with contextlib.suppress(OSError):
+            if Path(path).parent.parent == Path(os.path.realpath(config["worktree_dir"])):
+                Path(path).parent.rmdir()  # only succeeds when empty
+    print(f"removed {name_of(rec)}{kept}")
+
+
+# ---------------------------------------------------------------- main
+
+def ignore_signals():
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+def positive(kind):
+    def parse(text):
+        value = kind(text)
+        if not 0 < value < float("inf"):
+            raise ValueError
+        return value
+    parse.__name__ = "positive number"
+    return parse
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="rexmux", description="Run coding agents in git worktrees, each in its own Rex tab.",
+                                epilog="NAME is a worktree's handle, branch, PROJECT:HANDLE, or path.")
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(run, name, text, **kw):
+        c = sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + ".", allow_abbrev=False, **kw)
+        c.set_defaults(run=run)
+        return c
+
+    def launch_options(c):
+        c.add_argument("-b", "--background", action="store_true", help="don't focus the tab")
+        c.add_argument("-a", "--agent", help="agent name from the config file")
+        c.add_argument("-P", "--prompt-file", metavar="FILE", help="start the agent with this file's text ('-' for stdin)")
+
+    c = command(cmd_add, "add", "create a worktree and start an agent in a new tab")
+    c.add_argument("branch", help="branch to create, or an existing one to check out")
+    c.add_argument("--base", help="branch or commit to start from (default: the current branch)")
+    launch_options(c)
+    c = command(cmd_list, "list", "list worktrees")
+    c.add_argument("--all", action="store_true", help="every repository, not just this one")
+    c.add_argument("--json", action="store_true")
+    c = command(cmd_status, "status", "show what each open agent is doing")
+    c.add_argument("--all", action="store_true", help="every repository, not just this one")
+    c.add_argument("--json", action="store_true")
+    c = command(cmd_wait, "wait", "wait until an agent is done, blocked or gone",
+                epilog=f"Exit status: 0 done, {EXIT_BLOCKED} blocked on a prompt, {EXIT_GONE} gone, "
+                       f"{EXIT_AGENT_ERROR} the agent reported an error, {EXIT_TIMEOUT} timed out.")
+    c.add_argument("name", metavar="NAME")
+    c.add_argument("--timeout", type=positive(float), metavar="SECONDS")
+    c = command(cmd_capture, "capture", "print the end of an agent's screen and scrollback")
+    c.add_argument("name", metavar="NAME")
+    c.add_argument("-n", "--lines", type=positive(int), default=200, help="lines to print (default 200)")
+    c = command(cmd_send, "send", "send a message to an agent",
+                epilog=f"Never sends to an agent blocked on a prompt: exits with {EXIT_BLOCKED} and says which prompt.")
+    c.add_argument("name", metavar="NAME")
+    c.add_argument("text", nargs="?", metavar="TEXT", help="the message (default: read stdin)")
+    c.add_argument("--force", action="store_true", help="send even if the agent reports no status at all")
+    c = command(cmd_open, "open", "reopen a tab for an existing worktree, or focus the one it has")
+    c.add_argument("name", metavar="NAME")
+    launch_options(c)
+    c = command(cmd_close, "close", "close a worktree's tab, keeping the worktree and branch")
+    c.add_argument("name", metavar="NAME")
+    c = command(cmd_remove, "remove", "remove a worktree, its tab, and the branch if rexmux created it")
+    c.add_argument("name", metavar="NAME")
+    c.add_argument("-f", "--force", action="store_true", help="even if uncommitted changes, ignored files or unmerged commits are lost")
+    return p
+
+
+def main():
+    args = parser().parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        config = load_config()
+        return args.run(config, Rex(config), Store(), args) or 0
+    except Error as e:
+        print(f"rexmux: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        print("rexmux: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
